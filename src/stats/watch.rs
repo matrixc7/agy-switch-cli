@@ -25,8 +25,19 @@ use tokio::sync::mpsc;
 
 const ENTER_ALT_AND_HIDE_CURSOR: &[u8] = b"\x1b[?1049h\x1b[?25l";
 const MIN_WATCH_COLS: usize = 80;
-const MIN_WATCH_ROWS: usize = 24;
-const TOO_SMALL_PROMPT: &str = "Terminal too small (need >= 80x24; q to quit)";
+const MIN_WATCH_ROWS: usize = 16;
+
+fn watch_size_supported(cols: usize, rows: usize) -> bool {
+    cols >= MIN_WATCH_COLS && rows >= MIN_WATCH_ROWS
+}
+
+fn format_watch_too_small_prompt(cols: usize, rows: usize) -> String {
+    if cols == 0 || rows == 0 {
+        return String::new();
+    }
+    let msg = format!("Too small {cols}x{rows} · need {MIN_WATCH_COLS}x{MIN_WATCH_ROWS} · q quit");
+    truncate_display_width(&msg, cols).0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsWatchView {
@@ -120,7 +131,12 @@ impl Drop for WatchTerminalGuard {
 }
 
 fn current_terminal_size() -> (usize, usize) {
-    query_stdout_winsize().map_or((120, 24), |(c, r)| (usize::from(c), usize::from(r)))
+    if let Some((c, r)) = query_stdout_winsize() {
+        return (usize::from(c), usize::from(r));
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map_or((0, 0), |(c, r)| (usize::from(c), usize::from(r)))
 }
 
 fn map_crossterm_event(ev: Event) -> Option<WatchKey> {
@@ -133,7 +149,7 @@ fn map_crossterm_event(ev: Event) -> Option<WatchKey> {
     let plain_or_shift = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
     match key.code {
         KeyCode::Char('q' | 'Q') if plain_or_shift => Some(WatchKey::Quit),
-        KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('c' | 'C' | 'd' | 'D') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             Some(WatchKey::Quit)
         }
         KeyCode::Esc if key.modifiers.is_empty() => Some(WatchKey::Quit),
@@ -159,9 +175,13 @@ fn spawn_stdin_key_listener(
                         Ok(ev) => {
                             if let Some(key) = map_crossterm_event(ev) {
                                 let is_quit = key == WatchKey::Quit;
-                                let _ = tx.send(key);
                                 if is_quit {
+                                    let _ = tx.send(key);
                                     break;
+                                }
+                                let (c, r) = current_terminal_size();
+                                if watch_size_supported(c, r) {
+                                    let _ = tx.send(key);
                                 }
                             }
                         }
@@ -292,7 +312,7 @@ pub(crate) fn compute_stats_watch_fingerprint(
     Some(StatsWatchFingerprint { entries })
 }
 
-/// Compose a height- and width-bounded frame. Below `80x24`, emit a single-line safe prompt.
+/// Compose a height- and width-bounded frame. Below `80x16`, emit a single-line safe prompt.
 pub(crate) fn build_watch_frame(
     rendered_body: &str,
     view: StatsWatchView,
@@ -305,8 +325,8 @@ pub(crate) fn build_watch_frame(
     if cols == 0 || rows == 0 {
         return String::new();
     }
-    if cols < MIN_WATCH_COLS || rows < MIN_WATCH_ROWS {
-        return truncate_display_width(TOO_SMALL_PROMPT, cols).0;
+    if !watch_size_supported(cols, rows) {
+        return format_watch_too_small_prompt(cols, rows);
     }
 
     let footer_raw = format!(
@@ -436,6 +456,12 @@ pub async fn run_stats_watch(
 
     let mut need_scan = true;
     let mut need_redraw = true;
+    let mut last_rendered_size: Option<(usize, usize)> = None;
+
+    let key_allowed_for_screen = |last_rendered: Option<(usize, usize)>| -> bool {
+        let live = current_terminal_size();
+        watch_size_supported(live.0, live.1) && last_rendered == Some(live)
+    };
 
     loop {
         if need_scan {
@@ -467,11 +493,15 @@ pub async fn run_stats_watch(
                             break None;
                         }
                         Some(WatchKey::ToggleView) => {
-                            active_view = active_view.toggle();
-                            follow_up_scan = true;
+                            if key_allowed_for_screen(last_rendered_size) {
+                                active_view = active_view.toggle();
+                                follow_up_scan = true;
+                            }
                         }
                         Some(WatchKey::Refresh) => {
-                            follow_up_scan = true;
+                            if key_allowed_for_screen(last_rendered_size) {
+                                follow_up_scan = true;
+                            }
                         }
                     },
                 }
@@ -505,8 +535,11 @@ pub async fn run_stats_watch(
         }
 
         if need_redraw {
+            let prev_was_small =
+                last_rendered_size.is_some_and(|(c, r)| !watch_size_supported(c, r));
             let (cols, rows) = current_terminal_size();
-            let body = if cols >= MIN_WATCH_COLS && rows >= MIN_WATCH_ROWS {
+            let now_supported = watch_size_supported(cols, rows);
+            let body = if now_supported {
                 cached_snapshot
                     .as_ref()
                     .map(|s| s.render_for_width(cols))
@@ -526,7 +559,20 @@ pub async fn run_stats_watch(
             if write_ansi_watch_frame(&frame).is_err() {
                 break;
             }
+            last_rendered_size = Some((cols, rows));
             need_redraw = false;
+            if prev_was_small && now_supported {
+                let mut saw_quit = false;
+                while let Ok(k) = key_rx.try_recv() {
+                    if k == WatchKey::Quit {
+                        saw_quit = true;
+                        break;
+                    }
+                }
+                if saw_quit {
+                    break;
+                }
+            }
         }
 
         tokio::select! {
@@ -557,13 +603,21 @@ pub async fn run_stats_watch(
             maybe_key = key_rx.recv() => match maybe_key {
                 None | Some(WatchKey::Quit) => break,
                 Some(WatchKey::ToggleView) => {
-                    active_view = active_view.toggle();
-                    ticker.reset();
-                    need_scan = true;
+                    if key_allowed_for_screen(last_rendered_size) {
+                        active_view = active_view.toggle();
+                        ticker.reset();
+                        need_scan = true;
+                    } else {
+                        need_redraw = true;
+                    }
                 }
                 Some(WatchKey::Refresh) => {
-                    ticker.reset();
-                    need_scan = true;
+                    if key_allowed_for_screen(last_rendered_size) {
+                        ticker.reset();
+                        need_scan = true;
+                    } else {
+                        need_redraw = true;
+                    }
                 }
             },
         }
@@ -609,24 +663,38 @@ mod tests {
             .map(|i| format!("row {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let clipped = build_watch_frame(
-            &tall_body,
-            StatsWatchView::List,
+        for (cols, rows) in [(80usize, 16usize), (80, 23), (80, 24)] {
+            let clipped = build_watch_frame(
+                &tall_body,
+                StatsWatchView::List,
+                3,
+                "10:52:14",
+                None,
+                cols,
+                rows,
+            );
+            let clipped_lines: Vec<&str> = clipped.lines().collect();
+            assert_eq!(clipped_lines.len(), rows);
+            assert!(clipped_lines[rows - 2].contains("more line(s)"));
+            assert!(clipped_lines[rows - 1].contains("Live [list]:"));
+        }
+
+        let summary_16 = build_watch_frame(
+            body,
+            StatsWatchView::Summary,
             3,
             "10:52:14",
-            None,
+            Some("SQLite busy"),
             80,
-            24,
+            16,
         );
-        let clipped_lines: Vec<&str> = clipped.lines().collect();
-        assert_eq!(clipped_lines.len(), 24);
-        assert!(clipped_lines[22].contains("more line(s)"));
-        assert!(clipped_lines[23].contains("Live [list]:"));
+        assert!(summary_16.contains("Summary") && summary_16.contains("Warning: SQLite busy"));
+        assert!(summary_16.contains("Live [summary]:"));
 
         let small = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 79, 24);
-        assert_eq!(small, TOO_SMALL_PROMPT);
-        let short = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 80, 23);
-        assert_eq!(short, TOO_SMALL_PROMPT);
+        assert_eq!(small, format_watch_too_small_prompt(79, 24));
+        let short = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 80, 15);
+        assert_eq!(short, format_watch_too_small_prompt(80, 15));
         let tiny = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 20, 5);
         assert!(UnicodeWidthStr::width(tiny.as_str()) <= 20);
         assert_eq!(
@@ -704,6 +772,10 @@ mod tests {
         );
         assert_eq!(
             map_crossterm_event(k(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(WatchKey::Quit)
+        );
+        assert_eq!(
+            map_crossterm_event(k(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             Some(WatchKey::Quit)
         );
         assert_eq!(

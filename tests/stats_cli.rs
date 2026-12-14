@@ -474,6 +474,23 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
             "Arrow + Tab did not return to summary view:\n{back_txt}"
         );
 
+        // Shrink to 80x15 -> shows 80x16 too-small prompt and blocks Tab view toggle;
+        // resize to 80x16 -> renders readable Summary with Live bar still on summary view.
+        screen.clear();
+        pty.resize(80, 15);
+        let small_watch = pty.wait_for_text(&mut screen, "Too small 80x15", 80);
+        assert!(small_watch.contains("need 80x16"));
+        pty.send(b"\t");
+        screen.clear();
+        pty.resize(80, 16);
+        let min_watch = pty.wait_for_text(&mut screen, "Live [summary]: every 1s", 80);
+        assert!(
+            min_watch.contains("Live [summary]: every 1s")
+                && min_watch.contains("Total input")
+                && min_watch.contains("TTFT"),
+            "80x16 watch view did not preserve summary metrics:\n{min_watch}"
+        );
+
         // Press `q` -> clean exit 0, alt screen exited, and ECHO/ICANON restored
         screen.clear();
         pty.send(b"q");

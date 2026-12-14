@@ -39,6 +39,20 @@ pub(super) fn account_state_label(disabled: bool, validation_blocked: bool) -> &
     }
 }
 
+fn push_wrapped_detail_field(
+    lines: &mut Vec<String>,
+    label: &str,
+    value: &str,
+    inner_width: usize,
+) {
+    let cont = " ".repeat(display_width(label));
+    if let Some(wrapped) = wrap_hanging_indent(label, &cont, value, inner_width) {
+        lines.extend(wrapped);
+    } else {
+        lines.push(truncate_to_cols(&format!("{label}{value}"), inner_width));
+    }
+}
+
 pub(super) fn build_account_detail_lines(
     acc: &crate::domain::account::AccountRecord,
     is_selected: bool,
@@ -59,17 +73,27 @@ pub(super) fn build_account_detail_lines(
     } else {
         format!("  {}", badges.join(" "))
     };
-    lines.push(format!(
-        "Account : {}{badge_suffix}",
-        format_account_email_with_label(acc)
-    ));
-    lines.push(format!("ID      : {}", terminal_text(&acc.id)));
+    push_wrapped_detail_field(
+        &mut lines,
+        "Account : ",
+        &format!("{}{badge_suffix}", format_account_email_with_label(acc)),
+        inner_width,
+    );
+    push_wrapped_detail_field(
+        &mut lines,
+        "ID      : ",
+        &terminal_text(&acc.id),
+        inner_width,
+    );
 
     let state_str = account_state_label(acc.disabled, acc.is_validation_blocked_at(now_unix));
     let last_used_str = format_last_used_cell(acc, is_selected, now_unix);
-    lines.push(format!(
-        "State   : {state_str} · Last used: {last_used_str}"
-    ));
+    push_wrapped_detail_field(
+        &mut lines,
+        "State   : ",
+        &format!("{state_str} · Last used: {last_used_str}"),
+        inner_width,
+    );
 
     if acc.disabled {
         let reason_line = match acc.disabled_code {
@@ -82,11 +106,13 @@ pub(super) fn build_account_detail_lines(
             Some(DisableReasonCode::AccountSuspended) => "AccountSuspended",
             Some(DisableReasonCode::Manual) | None => "Manual (disabled by user)",
         };
-        lines.push(format!("Reason  : {reason_line}"));
+        push_wrapped_detail_field(&mut lines, "Reason  : ", reason_line, inner_width);
     } else if acc.is_validation_blocked_at(now_unix) {
-        lines.push(
-            "Reason  : Google 403 VALIDATION_REQUIRED — switch in, open agy to verify, press r."
-                .into(),
+        push_wrapped_detail_field(
+            &mut lines,
+            "Reason  : ",
+            "Google 403 VALIDATION_REQUIRED — switch in, open agy to verify, press r.",
+            inner_width,
         );
     }
 
@@ -97,10 +123,15 @@ pub(super) fn build_account_detail_lines(
         .map(terminal_text)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "antigravity_enterprise".into());
-    lines.push(format!(
-        "OAuth   : {oauth_client} · Token expires: {}",
-        format_token_expiry_countdown(acc.token.expiry_timestamp, now_unix)
-    ));
+    push_wrapped_detail_field(
+        &mut lines,
+        "OAuth   : ",
+        &format!(
+            "{oauth_client} · Token expires: {}",
+            format_token_expiry_countdown(acc.token.expiry_timestamp, now_unix)
+        ),
+        inner_width,
+    );
 
     if let Some(q) = acc
         .quota
@@ -135,16 +166,31 @@ pub(super) fn build_account_detail_lines(
         } else {
             String::new()
         };
-        lines.push(format!(
-            "Updated : {} ({} · source: {:?} · {eval_tag}){used_after_suffix}",
-            format_unix_local_minute(q.last_updated),
-            format_relative_age(q.last_updated, now_unix),
-            q.source_env,
-        ));
+        push_wrapped_detail_field(
+            &mut lines,
+            "Updated : ",
+            &format!(
+                "{} ({} · source: {:?} · {eval_tag}){used_after_suffix}",
+                format_unix_local_minute(q.last_updated),
+                format_relative_age(q.last_updated, now_unix),
+                q.source_env,
+            ),
+            inner_width,
+        );
     } else if is_selected {
-        lines.push("Updated : never refreshed (press r to fetch)".into());
+        push_wrapped_detail_field(
+            &mut lines,
+            "Updated : ",
+            "never refreshed (press r to fetch)",
+            inner_width,
+        );
     } else {
-        lines.push("Updated : never refreshed (switch with s, then press r)".into());
+        push_wrapped_detail_field(
+            &mut lines,
+            "Updated : ",
+            "never refreshed (switch with s, then press r)",
+            inner_width,
+        );
     }
 
     lines.push(String::new());
@@ -227,8 +273,7 @@ pub(super) fn build_account_detail_lines(
             } else {
                 "            ".to_string()
             };
-            let meter = format_bar_and_pct_with_blocks(row.pct, 10);
-            let reset_col = match row.reset_paren.as_deref() {
+            let reset_full = match row.reset_paren.as_deref() {
                 Some(p) => format!(
                     "{}  {}{p}",
                     row.reset_dt,
@@ -236,7 +281,55 @@ pub(super) fn build_account_detail_lines(
                 ),
                 None => row.reset_dt.clone(),
             };
-            lines.push(format!("{prefix}  {:<6} {meter}  {reset_col}", row.win));
+            let wide_line = format!(
+                "{prefix}  {:<6} {}  {reset_full}",
+                row.win,
+                format_bar_and_pct_with_blocks(row.pct, 10)
+            );
+            if display_width(&wide_line) <= inner_width {
+                lines.push(wide_line);
+                continue;
+            }
+            let short_dt = row
+                .reset_dt
+                .get(5..)
+                .filter(|_| row.reset_dt.len() >= 16 && row.reset_dt.as_bytes()[4] == b'-')
+                .unwrap_or(row.reset_dt.as_str());
+            let reset_short = match row.reset_paren.as_deref() {
+                Some(p) => format!("{short_dt} {p}"),
+                None => short_dt.to_string(),
+            };
+            let mid_line = format!(
+                "{prefix}  {:<6} {}  {reset_short}",
+                row.win,
+                format_bar_and_pct_with_blocks(row.pct, 6)
+            );
+            if display_width(&mid_line) <= inner_width {
+                lines.push(mid_line);
+                continue;
+            }
+            let compact_reset = match row.reset_paren.as_deref() {
+                Some(p) => format!("{short_dt} {p}"),
+                None => row.reset_dt.clone(),
+            };
+            let barless = format!(
+                "{prefix}  {:<6} {}  {compact_reset}",
+                row.win,
+                format_pct_padded(row.pct)
+            );
+            if display_width(&barless) <= inner_width {
+                lines.push(barless);
+            } else {
+                let minimal_reset = row.reset_paren.as_deref().unwrap_or(short_dt);
+                lines.push(truncate_to_cols(
+                    &format!(
+                        "{prefix}  {:<6} {}  {minimal_reset}",
+                        row.win,
+                        format_pct_padded(row.pct)
+                    ),
+                    inner_width,
+                ));
+            }
         }
     }
     if !rendered_any_bucket {
@@ -356,8 +449,8 @@ pub(super) fn render_detail_card_lines(
     cols: usize,
     avail_rows: usize,
 ) -> Vec<String> {
-    let inner_w = cols - 4;
-    let inner_rows = avail_rows - 2;
+    let inner_w = cols.saturating_sub(4);
+    let inner_rows = avail_rows.saturating_sub(2);
     let logical = build_account_detail_lines(acc, is_selected, is_marked, now_unix, inner_w);
     let slice = slice_detail_lines_with_scroll(&logical, detail_scroll, inner_rows);
     let top_label = (slice.above > 0).then(|| format!("↑ {} more line(s) above", slice.above));

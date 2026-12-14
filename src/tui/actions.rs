@@ -31,6 +31,9 @@ impl TuiLiveFrame<'_> {
             cursor_idx: self.cursor_idx,
             scroll_offset,
             transient_notice: notice,
+            pending_input: None,
+            pending_confirm: None,
+            home_dir: &self.repo.paths().home_dir,
             now_unix: crate::domain::clock::current_unix_seconds(),
         });
     }
@@ -133,6 +136,7 @@ pub(super) async fn run_single_refresh_in_tui(
         .await
     });
     let mut interrupted_r = false;
+    let mut last_size = query_live_terminal_size();
     let refresh_res = loop {
         tokio::select! {
             _ = exit_sigs.recv() => {
@@ -145,7 +149,9 @@ pub(super) async fn run_single_refresh_in_tui(
                     interrupted_r = true;
                     break None;
                 }
-                if saw_resize {
+                let live_size = query_live_terminal_size();
+                if saw_resize || live_size != last_size {
+                    last_size = live_size;
                     frame.redraw(detail_scroll, scroll_offset, Some(&refreshing_msg));
                 }
             }
@@ -239,12 +245,13 @@ pub(super) fn export_accounts_in_tui(
 pub(super) fn set_accounts_disabled_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
-    marked_ids: Option<&[String]>,
+    target_ids: Option<&[String]>,
+    is_marked_scope: bool,
     disable: bool,
     transient_status: &mut TransientStatus,
 ) {
     let now_unix = crate::domain::clock::current_unix_seconds();
-    let reason = if marked_ids.is_some() {
+    let reason = if is_marked_scope {
         "Disabled marked in TUI"
     } else {
         "Disabled all in TUI"
@@ -252,7 +259,7 @@ pub(super) fn set_accounts_disabled_in_tui(
     let res: CliResult<(usize, usize)> = (|| {
         reconcile_pending_journal_before_write(repo, backend, now_unix)?;
         let owned_all: Vec<String>;
-        let ids: &[String] = match marked_ids {
+        let ids: &[String] = match target_ids {
             Some(ids) => ids,
             None => {
                 owned_all = repo
@@ -293,7 +300,7 @@ pub(super) fn set_accounts_disabled_in_tui(
         ("Enabled", "enabled")
     };
     let done_at = Instant::now();
-    match (res, marked_ids.is_some()) {
+    match (res, is_marked_scope) {
         (Ok((0, total)), true) => transient_status.set_info(
             format!("All {total} marked account(s) are already {lower}."),
             done_at,
@@ -321,6 +328,8 @@ pub(super) fn delete_marked_accounts_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     account_ids: &[String],
+    force_selected_id: Option<&str>,
+    clear_slot_account_id: Option<&str>,
     cursor_idx: &mut usize,
     transient_status: &mut TransientStatus,
 ) -> Vec<String> {
@@ -330,11 +339,9 @@ pub(super) fn delete_marked_accounts_in_tui(
 
     for id in account_ids {
         let now_unix = crate::domain::clock::current_unix_seconds();
-        let is_active = repo.read_snapshot().ok().is_some_and(|snap| {
-            let sess = resolve_session_identity(&backend.inspect_slot(repo.paths()), &snap);
-            is_active_or_selected(&snap, &sess, id)
-        });
-        match execute_account_delete(repo, backend, id, is_active, is_active, now_unix) {
+        let force_sel = force_selected_id == Some(id.as_str());
+        let clear_slot = clear_slot_account_id == Some(id.as_str());
+        match execute_account_delete(repo, backend, id, force_sel, clear_slot, now_unix) {
             Ok((_deleted, cleared_slot)) => {
                 deleted_ids.push(id.clone());
                 if cleared_slot {
@@ -392,6 +399,7 @@ pub(super) fn delete_account_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     account_id: &str,
+    force_selected: bool,
     clear_active_slot: bool,
     cursor_idx: &mut usize,
     transient_status: &mut TransientStatus,
@@ -401,7 +409,7 @@ pub(super) fn delete_account_in_tui(
         repo,
         backend,
         account_id,
-        clear_active_slot,
+        force_selected,
         clear_active_slot,
         now_unix,
     );
@@ -479,13 +487,11 @@ pub(super) fn format_tui_switch_status_notice(
     let id = terminal_text(&out.target_account_id);
     let email = terminal_text(&out.target_email);
     if out.validation_blocked && out.runtime_warning.is_some() {
-        format!("Switched (verify-blocked): open new agy to verify, press r — {email} ({id})")
+        format!("verify-blocked: open new agy, press r — {email} ({id})")
     } else if out.validation_blocked {
-        format!("Switched (verify-blocked): open agy to verify, press r — {email} ({id})")
+        format!("verify-blocked: open agy, press r — {email} ({id})")
     } else if out.runtime_warning.is_some() {
-        format!(
-            "Switched active slot to {id} ({email}) — running `agy` keeps startup login; new `agy` uses this account."
-        )
+        format!("Switched: new agy uses this; running keeps old — {email} ({id})")
     } else {
         format!("Switched active slot to {id} ({email}).")
     }
@@ -497,7 +503,7 @@ pub(super) fn format_tui_refresh_status_notice(
     let id = terminal_text(&outcome.account.id);
     let email = terminal_text(&outcome.account.email);
     if outcome.validation_blocked {
-        format!("Refresh blocked (verify-blocked): open agy to verify, press r — {email} ({id})")
+        format!("verify-blocked: open agy, press r — {email} ({id})")
     } else {
         format!("Refreshed quota for {email}.")
     }

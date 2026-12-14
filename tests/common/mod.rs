@@ -962,6 +962,21 @@ impl PtyChild {
         String::from_utf8_lossy(buf).into_owned()
     }
 
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        use std::os::fd::AsRawFd;
+        let win = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &win) },
+            0,
+            "TIOCSWINSZ resize to {cols}x{rows} failed"
+        );
+    }
+
     pub fn echo_enabled(&self) -> bool {
         use std::os::fd::AsRawFd;
         let mut t: libc::termios = unsafe { std::mem::zeroed() };

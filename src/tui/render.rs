@@ -477,11 +477,57 @@ pub(super) fn pick_wide_or_compact(
     truncate_to_cols(candidate, cols)
 }
 
-pub(super) fn build_dashboard_frame_full(
+fn build_standard_bottom_lines(
+    view: &TuiFrameView<'_>,
+    detail_is_active: bool,
+    cols: usize,
+    rows: usize,
+    max_prompt_rows: usize,
+) -> (Vec<String>, usize, bool) {
+    if let Some(inp) = view.pending_input {
+        let lines = build_input_footer(inp, view.home_dir, cols, max_prompt_rows.min(2));
+        let n = lines.len();
+        return (lines, n, false);
+    }
+    if let Some(confirm) = view.pending_confirm {
+        let prompt = build_confirm_footer(confirm, cols, rows, max_prompt_rows);
+        let n = prompt.lines.len();
+        return (prompt.lines, n, prompt.confirm_fully_shown);
+    }
+    let mut lines: Vec<String> = if view.detail_view && !view.accounts.is_empty() {
+        vec![detail_keys_help_for_width(cols, detail_is_active)]
+    } else {
+        keys_help_two_lines_for_width(cols).to_vec()
+    };
+    let help_len = lines.len();
+    let status_line = match view.transient_notice {
+        Some(msg) if !msg.is_empty() => {
+            truncate_to_cols(&format!("Status: {}", terminal_text(msg)), cols)
+        }
+        _ => format_marked_footer_summary(
+            view.accounts,
+            view.marked_ids,
+            cols.saturating_sub("Status: ".len()),
+        )
+        .map(|s| truncate_to_cols(&format!("Status: {s}"), cols))
+        .unwrap_or_default(),
+    };
+    if !status_line.is_empty() {
+        lines.push(status_line);
+    }
+    let reserved = if view.detail_view && !view.accounts.is_empty() {
+        lines.len()
+    } else {
+        help_len + 1
+    };
+    (lines, reserved, false)
+}
+
+pub(super) fn build_dashboard_frame_with_meta(
     view: &mut TuiFrameView<'_>,
     term_cols: u16,
     term_rows: u16,
-) -> String {
+) -> (String, FrameRenderMeta) {
     let accounts = view.accounts;
     let session_id = view.session_id;
     let rotated_active_id = view.rotated_active_id;
@@ -490,7 +536,6 @@ pub(super) fn build_dashboard_frame_full(
     let marked_ids = view.marked_ids;
     let detail_view = view.detail_view;
     let cursor_idx = view.cursor_idx;
-    let transient_notice = view.transient_notice;
     let now_unix = view.now_unix;
 
     let cols = term_cols as usize;
@@ -500,13 +545,28 @@ pub(super) fn build_dashboard_frame_full(
     } else {
         cursor_idx.min(accounts.len() - 1)
     };
+    let layout_mode = resolve_layout(cols, rows);
     if cols == 0 || rows == 0 {
         *view.scroll_offset = cur;
-        return String::new();
+        return (
+            String::new(),
+            FrameRenderMeta {
+                size: (cols, rows),
+                layout: TuiLayout::TooSmall,
+                confirm_fully_shown: false,
+            },
+        );
     }
-    if cols < MIN_TUI_COLS || rows < MIN_TUI_ROWS {
+    if layout_mode == TuiLayout::TooSmall {
         *view.scroll_offset = cur;
-        return truncate_to_cols(TUI_TOO_SMALL_LINE, cols);
+        return (
+            format_too_small_line(cols, rows),
+            FrameRenderMeta {
+                size: (cols, rows),
+                layout: TuiLayout::TooSmall,
+                confirm_fully_shown: false,
+            },
+        );
     }
 
     let clean_backend_tag = match backend_tag.trim() {
@@ -519,6 +579,19 @@ pub(super) fn build_dashboard_frame_full(
     let active_slot_id = resolve_active_slot_account_id(session_id, rotated_active_id);
     let active_acc = resolve_active_account(accounts, session_id, rotated_active_id);
     let quota_hdr = build_active_quota_header(active_acc, now_unix);
+
+    if layout_mode == TuiLayout::Compact {
+        return render_compact_dashboard(
+            view,
+            clean_backend_tag,
+            active_slot_id,
+            &quota_hdr,
+            cur,
+            cols,
+            rows,
+        );
+    }
+
     let last_used_cells: Vec<String> = accounts
         .iter()
         .map(|acc| format_last_used_cell(acc, active_slot_id == Some(acc.id.as_str()), now_unix))
@@ -557,23 +630,9 @@ pub(super) fn build_dashboard_frame_full(
 
     let detail_is_active =
         !accounts.is_empty() && active_slot_id == Some(accounts[cur].id.as_str());
-    let footer_help_lines: Vec<String> = if detail_view && !accounts.is_empty() {
-        vec![detail_keys_help_for_width(cols, detail_is_active)]
-    } else {
-        keys_help_two_lines_for_width(cols).to_vec()
-    };
-    let status_line = match transient_notice {
-        Some(msg) if !msg.is_empty() => {
-            truncate_to_cols(&format!("Status: {}", terminal_text(msg)), cols)
-        }
-        _ => format_marked_footer_summary(
-            accounts,
-            marked_ids,
-            cols.saturating_sub("Status: ".len()),
-        )
-        .map(|s| truncate_to_cols(&format!("Status: {s}"), cols))
-        .unwrap_or_default(),
-    };
+    let max_prompt_rows = rows.saturating_sub(1 + status_header_lines.len());
+    let (bottom_lines, reserved_bottom_rows, confirm_fully_shown) =
+        build_standard_bottom_lines(view, detail_is_active, cols, rows, max_prompt_rows);
 
     let marked_count = accounts
         .iter()
@@ -594,45 +653,57 @@ pub(super) fn build_dashboard_frame_full(
             cur + 1,
             accounts.len()
         );
-        let fixed_chrome = 1
-            + status_header_lines.len()
-            + footer_help_lines.len()
-            + usize::from(!status_line.is_empty());
-        let avail_rows = rows.saturating_sub(fixed_chrome).max(3);
+        let fixed_chrome = 1 + status_header_lines.len() + reserved_bottom_rows;
+        let avail_rows = rows.saturating_sub(fixed_chrome);
         let mut frame_lines = Vec::with_capacity(rows);
         frame_lines.push(truncate_to_cols(&title, cols));
         frame_lines.extend(status_header_lines);
-        frame_lines.extend(render_detail_card_lines(
-            acc,
-            is_sel,
-            is_marked,
-            view.detail_scroll,
-            now_unix,
-            cols,
-            avail_rows,
-        ));
-        frame_lines.extend(footer_help_lines);
-        if !status_line.is_empty() {
-            frame_lines.push(status_line);
+        if avail_rows >= 3 {
+            frame_lines.extend(render_detail_card_lines(
+                acc,
+                is_sel,
+                is_marked,
+                view.detail_scroll,
+                now_unix,
+                cols,
+                avail_rows,
+            ));
         }
+        frame_lines.extend(bottom_lines);
         frame_lines.truncate(rows);
-        return frame_lines.join("\r\n");
+        return (
+            frame_lines.join("\r\n"),
+            FrameRenderMeta {
+                size: (cols, rows),
+                layout: TuiLayout::Standard,
+                confirm_fully_shown,
+            },
+        );
     }
 
     // Pre-compute global single-line column budgets across ALL accounts so bordered table rows NEVER
     // wrap onto multiple physical lines when long emails scroll into the viewport,
-    // guaranteeing 100% constant frame height across every cursor position!
+    // guaranteeing constant frame height across every cursor position.
     let layout =
         AccountTableLayout::compute(accounts, &last_used_cells, show_id_col, cols, now_unix);
 
-    let fixed_chrome_lines = 1 + status_header_lines.len() + 1 + footer_help_lines.len() + 1;
+    let fixed_chrome_lines = 1 + status_header_lines.len() + 1 + reserved_bottom_rows;
     let max_table_lines = rows.saturating_sub(fixed_chrome_lines);
+    let can_render_table = max_table_lines >= 5 || (accounts.is_empty() && max_table_lines >= 4);
     let (title, start, end, show_top, show_bottom) = if accounts.is_empty() {
         *view.scroll_offset = 0;
         (
             "agy-switch-cli Headless SSH Dashboard  [0 accounts]".to_string(),
             0,
             0,
+            false,
+            false,
+        )
+    } else if !can_render_table {
+        (
+            format_dashboard_title(cur, cur + 1, accounts.len(), &marked_title_part),
+            cur,
+            cur,
             false,
             false,
         )
@@ -656,23 +727,29 @@ pub(super) fn build_dashboard_frame_full(
     let mut frame_lines: Vec<String> = Vec::with_capacity(rows);
     frame_lines.push(truncate_to_cols(&title, cols));
     frame_lines.extend(status_header_lines);
-    frame_lines.push(String::new());
-    for line in layout.render_slice(
-        view,
-        &last_used_cells,
-        active_slot_id,
-        cur,
-        (start, end, show_top, show_bottom),
-    ) {
-        frame_lines.push(truncate_to_cols(&line, cols));
+    if can_render_table {
+        frame_lines.push(String::new());
+        for line in layout.render_slice(
+            view,
+            &last_used_cells,
+            active_slot_id,
+            cur,
+            (start, end, show_top, show_bottom),
+        ) {
+            frame_lines.push(truncate_to_cols(&line, cols));
+        }
     }
-    frame_lines.extend(footer_help_lines);
-    if !status_line.is_empty() {
-        frame_lines.push(status_line);
-    }
-
+    frame_lines.extend(bottom_lines);
     frame_lines.truncate(rows);
-    frame_lines.join("\r\n")
+
+    (
+        frame_lines.join("\r\n"),
+        FrameRenderMeta {
+            size: (cols, rows),
+            layout: TuiLayout::Standard,
+            confirm_fully_shown,
+        },
+    )
 }
 
 struct AccountTableLayout {

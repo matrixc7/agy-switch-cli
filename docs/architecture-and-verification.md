@@ -82,7 +82,7 @@ flowchart TD
 | `quota/official_cli.rs` | 官方 CLI 委托查额适配器：仅对当前官方活跃槽位按需执行 `agy -p "/usage" --output-format json < /dev/null`（`Stdio::null()`、512 KiB 有界输出、`kill_on_drop` + 30 秒超时 `child.kill()`、未认证交互登录提示即时中止与显式 `--backend file` D-Bus 隔离），同步回采最新令牌并自动维护 `validation_blocked` 状态 |
 | `switching/executor.rs` / `runner.rs` | 纯本地离线切槽执行器（`L1` 锁内单路径有效槽位切出前回采、单阶段日志写入、事务性 `--clear-active-slot` 删号与 `L3` 切出/切入时间戳记账），以及纯本地离线 `run -- agy` 受管包装启动器（仅转发 `SIGTERM`、显式 `file` 后端自动隔离 D-Bus） |
 | `stats/{mod,watch}.rs` | 纯离线零写入的混合只读 SQLite 会话库扫描器（`--source all\|cli\|app`；无伴生文件直开 `immutable=1`，活跃库私有 `0700` 副本 + 源指纹 4 次重试，零 `unsafe`）、单轨有效归档优先去重、逐片段 Protobuf 帧校验、反秘密/路径/邮箱/URL 模型名过滤、自然日与 `--recent <N>` 有界最小堆（`O(500)`）聚合与明细渲染，以及复用 `crossterm` 按键读取的 `--watch [SECS]` 实时终端看板 |
-| `cli/*` / `tui/mod.rs` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及最小尺寸 `80×24`（低于时显示单行 `Terminal too small (need >= 80x24; q to quit)` 并禁用明文导出确认）的 SSH 交互式终端看板 |
+| `cli/*` / `tui/*` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及拆分为 `mod/state/input/actions/render/compact/detail/tests` 的 SSH 交互式终端看板：支持三档尺寸分流（`< 60×12` 过小提示并丢弃业务按键、`>= 60×12` 紧凑无框列表与详情、`>= 80×20` 标准带框表）、零/未知尺寸不回退示意值、独立多行确认区及缩放/目标漂移自动失效，以及独立 `>= 80×24` 明文导出确认门槛 |
 
 ---
 
@@ -160,7 +160,7 @@ flowchart TD
   - **统一性能采样与响应式渲染（`stats summary` 与 `stats list` 共用谓词）**：
     - 两者共用同一条记录解码、事件时间与实测 `TPS`（`= live_output_tokens / live_streaming_duration`）过滤谓词：接受已完成步骤 `steps.status == 3`（`DONE`）与经压缩/清理的历史步骤 `steps.status == 5`（`CLEARED`），排除 `6`（`CANCELED`）、`12`（`INTERRUPTED`）与报错/进行中步骤，同时要求 `gen_metadata` 解码有效且无非空白的错误字符串、无非法或超限 `step_payload`、`retries == 0`、实时输出 `live_output_tokens > 0`、`ttft > 0` 且 `live_streaming_duration >= 1.0s`（兼容含工具调用与常规流式回复），状态简码覆盖 `ok` / `clr` / `err` / `canc` / `intr` / `run` / `unk` / `arch`。
     - `stats summary` 线性插值输出 `TTFT` 与 `TPS` 的 `P10 / P50 / P90` 分位值，并在 `Models` 七列表中统一展示 `Input`（总输入）、`Cached` 与一位小数 `Hit%`（存在未缓存输入时封顶 `99.9%`）。
-    - `stats list` 输出十列紧凑明细表，在 `80..94` 列下自动收紧时间与模型列宽；`--watch` 实时看板在终端低于 `80×24` 时统一显示单行过小提示。
+    - `stats list` 输出十列紧凑明细表，在 `80..94` 列下自动收紧时间与模型列宽；`--watch` 实时看板独立要求 `>= 80×16`，低于时显示单行过小提示并屏蔽非退出按键（非 watch 输出不受该高度门槛约束）。
   - 四组互斥窗口参数统一校验：`--recent <N>`（`1..=500`，`stats list` 默认 `10`）、`--range <today|yesterday|<N>d|all>`（`stats summary` 默认 `today`）、`--date <YYYY-MM-DD>` 与 `--from <YYYY-MM-DD> [--to <YYYY-MM-DD>]`。
 
 ---

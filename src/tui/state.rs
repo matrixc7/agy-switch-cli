@@ -5,40 +5,133 @@ pub(super) enum PendingTuiConfirm {
     DeleteAccount {
         account_id: String,
         email: String,
+        force_selected: bool,
         clear_active_slot: bool,
     },
     DeleteMarked {
         account_ids: Vec<String>,
-        includes_active: bool,
+        force_selected_id: Option<String>,
+        clear_slot_account_id: Option<String>,
     },
     DisableAll {
-        enabled_count: usize,
+        account_ids: Vec<String>,
     },
     DisableMarked {
-        account_ids: Vec<String>,
+        marked_ids: Vec<String>,
+        enabled_ids: Vec<String>,
     },
     ExportBundle {
         account_ids: Vec<String>,
+        all_accounts: bool,
         output_path: PathBuf,
     },
 }
 
-pub(super) fn is_active_or_selected(
-    snap: &crate::store::repository::StoreSnapshot,
-    session_id: &crate::domain::account::SessionIdentity,
-    id: &str,
-) -> bool {
+pub(super) fn is_index_selected(snap: &crate::store::repository::StoreSnapshot, id: &str) -> bool {
     snap.index.selected_account_id.as_deref() == Some(id)
-        || matches!(
-            session_id,
-            crate::domain::account::SessionIdentity::Matched { account_id, .. }
-                | crate::domain::account::SessionIdentity::DriftedKnown { account_id, .. }
-                if account_id == id
-        )
+}
+
+pub(super) fn active_slot_owner_id(
+    session_id: &crate::domain::account::SessionIdentity,
+) -> Option<&str> {
+    match session_id {
+        crate::domain::account::SessionIdentity::Matched { account_id, .. }
+        | crate::domain::account::SessionIdentity::DriftedKnown { account_id, .. } => {
+            Some(account_id.as_str())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn id_slice_matches_set(expected: &[String], actual: &HashSet<&str>) -> bool {
+    !expected.is_empty()
+        && expected.len() == actual.len()
+        && expected.iter().all(|id| actual.contains(id.as_str()))
 }
 
 pub(super) fn export_confirm_warning_fits(cols: usize, rows: usize) -> bool {
-    cols >= MIN_TUI_COLS && rows >= MIN_TUI_ROWS
+    cols >= EXPORT_MIN_COLS && rows >= EXPORT_MIN_ROWS
+}
+
+pub(super) fn confirm_matches_live_state(
+    confirm: &PendingTuiConfirm,
+    snap: &crate::store::repository::StoreSnapshot,
+    session_id: &crate::domain::account::SessionIdentity,
+) -> bool {
+    let accounts = &snap.accounts;
+    if accounts.is_empty() {
+        return false;
+    }
+    let live_slot_owner = active_slot_owner_id(session_id);
+    match confirm {
+        PendingTuiConfirm::DeleteAccount {
+            account_id,
+            email,
+            force_selected,
+            clear_active_slot,
+        } => accounts.iter().any(|a| {
+            a.id == *account_id
+                && a.email == *email
+                && is_index_selected(snap, &a.id) == *force_selected
+                && (live_slot_owner == Some(a.id.as_str())) == *clear_active_slot
+        }),
+        PendingTuiConfirm::DeleteMarked {
+            account_ids,
+            force_selected_id,
+            clear_slot_account_id,
+        } => {
+            let live_force = snap
+                .index
+                .selected_account_id
+                .as_deref()
+                .filter(|sid| account_ids.iter().any(|id| id == sid));
+            let live_clear = live_slot_owner.filter(|aid| account_ids.iter().any(|id| id == aid));
+            !account_ids.is_empty()
+                && account_ids
+                    .iter()
+                    .all(|id| accounts.iter().any(|a| a.id == *id))
+                && live_force == force_selected_id.as_deref()
+                && live_clear == clear_slot_account_id.as_deref()
+        }
+        PendingTuiConfirm::DisableAll { account_ids } => {
+            let live_enabled: HashSet<&str> = accounts
+                .iter()
+                .filter(|a| !a.disabled)
+                .map(|a| a.id.as_str())
+                .collect();
+            id_slice_matches_set(account_ids, &live_enabled)
+        }
+        PendingTuiConfirm::DisableMarked {
+            marked_ids,
+            enabled_ids,
+        } => {
+            let live_marked_enabled: HashSet<&str> = accounts
+                .iter()
+                .filter(|a| !a.disabled && marked_ids.iter().any(|id| id == &a.id))
+                .map(|a| a.id.as_str())
+                .collect();
+            !marked_ids.is_empty()
+                && marked_ids
+                    .iter()
+                    .all(|id| accounts.iter().any(|a| a.id == *id))
+                && id_slice_matches_set(enabled_ids, &live_marked_enabled)
+        }
+        PendingTuiConfirm::ExportBundle {
+            account_ids,
+            all_accounts,
+            ..
+        } => {
+            if *all_accounts {
+                let live_all: HashSet<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+                id_slice_matches_set(account_ids, &live_all)
+            } else {
+                !account_ids.is_empty()
+                    && account_ids
+                        .iter()
+                        .all(|id| accounts.iter().any(|a| a.id == *id))
+            }
+        }
+    }
 }
 
 pub(super) fn export_path_looks_like_secret(raw: &str, home_dir: &Path) -> bool {
@@ -65,60 +158,11 @@ pub(super) fn export_path_looks_like_secret(raw: &str, home_dir: &Path) -> bool 
     false
 }
 
-impl PendingTuiConfirm {
-    pub(super) fn prompt_message(&self) -> String {
-        const HINT: &str = "Press 'y' to confirm (any other key cancels).";
-        match self {
-            Self::DeleteAccount {
-                email,
-                clear_active_slot: true,
-                ..
-            } => format!(
-                "Delete active account {} and clear active agy slot? {HINT}",
-                terminal_text(email)
-            ),
-            Self::DeleteAccount { email, .. } => {
-                format!("Delete account {}? {HINT}", terminal_text(email))
-            }
-            Self::DeleteMarked {
-                account_ids,
-                includes_active: true,
-            } => format!(
-                "Delete {} marked account(s) (including active agy slot)? {HINT}",
-                account_ids.len()
-            ),
-            Self::DeleteMarked { account_ids, .. } => {
-                format!("Delete {} marked account(s)? {HINT}", account_ids.len())
-            }
-            Self::DisableAll { enabled_count } => {
-                format!("Disable all {enabled_count} account(s)? {HINT}")
-            }
-            Self::DisableMarked { account_ids } => {
-                format!("Disable {} marked account(s)? {HINT}", account_ids.len())
-            }
-            Self::ExportBundle {
-                account_ids,
-                output_path,
-            } => {
-                let safe_path = if crate::error::path_looks_like_accidental_secret(output_path) {
-                    "[REDACTED]".to_string()
-                } else {
-                    terminal_text(&output_path.to_string_lossy())
-                };
-                format!(
-                    "PLAINTEXT tokens [y/N]: export {} to {} (0600)",
-                    account_ids.len(),
-                    safe_path
-                )
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum PendingTuiInput {
     ExportPath {
         account_ids: Vec<String>,
+        all_accounts: bool,
         scope_label: String,
         buffer: String,
     },
@@ -130,34 +174,6 @@ pub(super) enum PendingTuiInput {
 }
 
 impl PendingTuiInput {
-    pub(super) fn prompt_message(&self, home_dir: &Path) -> String {
-        match self {
-            Self::ExportPath {
-                scope_label,
-                buffer,
-                ..
-            } => {
-                if export_path_looks_like_secret(buffer, home_dir) {
-                    format!(
-                        "Export {} path: [REDACTED]_  (Ctrl+U clear / Esc)",
-                        terminal_text(scope_label)
-                    )
-                } else {
-                    format!(
-                        "Export {} path: {}_  (Enter/Esc)",
-                        terminal_text(scope_label),
-                        terminal_text(buffer)
-                    )
-                }
-            }
-            Self::EditLabel { email, buffer, .. } => format!(
-                "Label for {} (empty clears): {}_  (Enter/Esc)",
-                terminal_text(email),
-                terminal_text(buffer)
-            ),
-        }
-    }
-
     pub(super) fn max_chars(&self) -> usize {
         match self {
             Self::ExportPath { .. } => MAX_TUI_EXPORT_PATH_CHARS,
@@ -302,7 +318,6 @@ pub(super) fn apply_pending_input_key(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     pending_confirm: &mut Option<PendingTuiConfirm>,
-    export_confirm_warning_rendered: &mut bool,
     transient_status: &mut TransientStatus,
 ) -> InputKeyOutcome {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('u' | 'U'))
@@ -327,6 +342,7 @@ pub(super) fn apply_pending_input_key(
             match inp {
                 PendingTuiInput::ExportPath {
                     account_ids,
+                    all_accounts,
                     buffer,
                     ..
                 } => {
@@ -339,19 +355,20 @@ pub(super) fn apply_pending_input_key(
                     } else {
                         match expand_tui_export_path(&buffer, &repo.paths().home_dir) {
                             Ok(output_path) => {
-                                let (cols, rows) = current_terminal_size();
-                                if !export_confirm_warning_fits(cols as usize, rows as usize) {
+                                let (cols, rows) = query_live_terminal_size().unwrap_or((0, 0));
+                                if !export_confirm_warning_fits(cols, rows) {
                                     transient_status.set_error(
-                                        "Export canceled: terminal too small to display PLAINTEXT export warning."
-                                            .into(),
+                                        format!(
+                                            "Export canceled: terminal requires >= {EXPORT_MIN_COLS}x{EXPORT_MIN_ROWS} to display PLAINTEXT warning."
+                                        ),
                                         Instant::now(),
                                     );
                                 } else {
                                     *pending_confirm = Some(PendingTuiConfirm::ExportBundle {
                                         account_ids,
+                                        all_accounts,
                                         output_path,
                                     });
-                                    *export_confirm_warning_rendered = false;
                                 }
                             }
                             Err(e) => {
