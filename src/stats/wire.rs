@@ -116,6 +116,7 @@ pub(super) struct ParsedWrapped<'a> {
     pub(super) raw_in: u64,
     pub(super) out_tok: u64,
     pub(super) cached_tok: u64,
+    pub(super) request_id: Option<&'a [u8]>,
     pub(super) embedded_ts: Option<u64>,
     pub(super) ttft: ParsedDuration,
     pub(super) streaming: ParsedDuration,
@@ -160,6 +161,12 @@ pub(super) fn parse_wrapped_into<'a>(
                     out.cached_tok = v;
                     Ok(())
                 }
+                (7, WireValue::Bytes(raw)) => {
+                    if !raw.is_empty() && raw.len() <= 128 {
+                        out.request_id = Some(raw);
+                    }
+                    Ok(())
+                }
                 (1 | 2 | 3 | 5, _) => Err(WireError),
                 _ => Ok(()),
             })
@@ -191,6 +198,7 @@ pub(super) fn parse_wrapped_into<'a>(
 }
 
 pub(super) struct ParsedOuterBlob<'a> {
+    pub(super) turn_uuid: Option<&'a str>,
     pub(super) has_error: bool,
     pub(super) wrapped_valid: bool,
     pub(super) wrapped: ParsedWrapped<'a>,
@@ -198,6 +206,7 @@ pub(super) struct ParsedOuterBlob<'a> {
 
 pub(super) fn parse_outer_blob(blob: &[u8]) -> Result<ParsedOuterBlob<'_>, WireError> {
     let mut out = ParsedOuterBlob {
+        turn_uuid: None,
         has_error: false,
         wrapped_valid: true,
         wrapped: ParsedWrapped::default(),
@@ -213,6 +222,12 @@ pub(super) fn parse_outer_blob(blob: &[u8]) -> Result<ParsedOuterBlob<'_>, WireE
             out.wrapped_valid = false;
             Ok(())
         }
+        (4, WireValue::Bytes(raw)) => {
+            if let Some(id) = parse_turn_uuid_bytes(raw) {
+                out.turn_uuid = Some(id);
+            }
+            Ok(())
+        }
         (5, WireValue::Bytes(raw)) => {
             let s = std::str::from_utf8(raw).map_err(|_| WireError)?;
             out.has_error = !s.trim().is_empty();
@@ -224,6 +239,21 @@ pub(super) fn parse_outer_blob(blob: &[u8]) -> Result<ParsedOuterBlob<'_>, WireE
     Ok(out)
 }
 
+pub(super) fn parse_turn_uuid_bytes(raw: &[u8]) -> Option<&str> {
+    if raw.len() != 36 {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    let ok = s.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    });
+    ok.then_some(s)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ModelNameClass {
     Absent,
@@ -231,22 +261,56 @@ pub(super) enum ModelNameClass {
     RejectedUntrusted,
 }
 
-/// Filter out control characters, non-ASCII text, paths, emails, URLs, and credential prefixes
-/// without maintaining a hardcoded public model-family dictionary (`M-8`).
+fn is_safe_provider_model_slash(cleaned: &str) -> bool {
+    let Some((provider, model)) = cleaned.split_once('/') else {
+        return true;
+    };
+    if provider.is_empty() || model.is_empty() || model.contains('/') {
+        return false;
+    }
+    let seg_ok = |seg: &str| {
+        !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.contains("..")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !seg_ok(provider) || !seg_ok(model) {
+        return false;
+    }
+    // Reject file-path-like alphabetic extensions (e.g. `fixtures/private.db`, `dir/key.json`)
+    // while keeping version dots followed by digits (e.g. `cli-proxy-api/gemini-3.8-flash-high`).
+    if let Some((_, ext)) = model.rsplit_once('.') {
+        if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filter out control characters, arbitrary non-ASCII text, paths, emails, URLs, and credential
+/// prefixes without maintaining a hardcoded public model-family dictionary (`M-8`).
+/// Permits printable ASCII, middle dot (`·`), and single-slash `provider/model` identifiers.
 pub(super) fn is_safe_model_name(cleaned: &str) -> bool {
     if cleaned.is_empty()
         || cleaned.len() > MAX_MODEL_NAME_BYTES
-        || !cleaned.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        || !cleaned
+            .chars()
+            .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == '\u{00B7}')
     {
         return false;
     }
     let lower = cleaned.to_ascii_lowercase();
-    !cleaned.contains(['/', '\\', '@'])
+    !cleaned.contains(['\\', '@'])
+        && !cleaned.contains("..")
+        && !cleaned.contains("://")
         && !cleaned.contains("ya29.")
         && !cleaned.contains("GOCSPX-")
         && !lower.contains("go-keyring-base64:")
         && !lower.starts_with("file:")
         && !lower.starts_with("unix:")
+        && is_safe_provider_model_slash(cleaned)
 }
 
 pub(super) fn classify_model_name(raw: &str) -> ModelNameClass {
@@ -267,16 +331,42 @@ pub(super) fn classify_model_name(raw: &str) -> ModelNameClass {
     ModelNameClass::Valid(collapsed)
 }
 
-pub(super) fn step_timestamp(step_metadata: &[u8]) -> Option<i64> {
+#[derive(Clone, Default)]
+pub(super) struct StepRowMeta {
+    pub(super) info: StepGenInfo,
+    pub(super) turn_uuid: Option<String>,
+    pub(super) request_id: Option<Vec<u8>>,
+}
+
+pub(super) fn decode_step_meta_fields(
+    step_metadata: &[u8],
+) -> (Option<i64>, Option<String>, Option<Vec<u8>>) {
     let mut secs = None;
-    visit_wire_fields(step_metadata, |num, val| match (num, val) {
+    let mut turn_uuid = None;
+    let mut request_id = None;
+    let ok = visit_wire_fields(step_metadata, |num, val| match (num, val) {
         (1, WireValue::Bytes(inner)) => parse_timestamp_into(inner, &mut secs),
         (1, _) => Err(WireError),
+        (12, WireValue::Bytes(raw)) => {
+            if let Some(id) = parse_turn_uuid_bytes(raw) {
+                turn_uuid = Some(id.to_string());
+            }
+            Ok(())
+        }
+        (35, WireValue::Bytes(raw)) => {
+            if !raw.is_empty() && raw.len() <= 128 {
+                request_id = Some(raw.to_vec());
+            }
+            Ok(())
+        }
         _ => Ok(()),
     })
-    .ok()?;
-    let secs = i64::try_from(secs?).ok()?;
-    (secs > 0).then_some(secs)
+    .is_ok();
+    if !ok {
+        return (None, None, None);
+    }
+    let ts = secs.and_then(|s| i64::try_from(s).ok()).filter(|&s| s > 0);
+    (ts, turn_uuid, request_id)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -343,10 +433,16 @@ pub(super) struct PerfSample {
     pub(super) output_tps: f64,
 }
 
-pub(super) fn build_generation_event(
-    w: &ParsedWrapped<'_>,
-    step_ts: Option<i64>,
-) -> Option<GenerationEvent> {
+pub(super) struct PartialGenEvent {
+    pub(super) model: String,
+    pub(super) uncached_input_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) cached_tokens: u64,
+    pub(super) total_tokens: u64,
+    pub(super) embedded_ts: Option<i64>,
+}
+
+pub(super) fn build_partial_generation_event(w: &ParsedWrapped<'_>) -> Option<PartialGenEvent> {
     if !w.present || !w.has_usage {
         return None;
     }
@@ -372,7 +468,6 @@ pub(super) fn build_generation_event(
         }
         None => None,
     };
-    let timestamp_seconds = embedded_ts.or(step_ts)?;
     let total_tokens = uncached_input_tokens
         .checked_add(w.cached_tok)?
         .checked_add(w.out_tok)?;
@@ -381,64 +476,157 @@ pub(super) fn build_generation_event(
         (_, ModelNameClass::Valid(mid)) => mid,
         _ => "Unknown".to_string(),
     };
-    Some(GenerationEvent {
+    Some(PartialGenEvent {
         model,
         uncached_input_tokens,
         output_tokens: w.out_tok,
         cached_tokens: w.cached_tok,
         total_tokens,
-        timestamp_seconds,
+        embedded_ts,
     })
 }
 
-pub(super) fn decode_live_record(
-    source_key: &str,
-    generation_idx: i64,
-    blob: Option<&[u8]>,
-    step_info: StepGenInfo,
-    archived_override: Option<&GenerationEvent>,
-) -> Option<InternalCallRecord> {
-    let parsed_opt = blob.map(parse_outer_blob);
-    let base_ev = match archived_override {
-        Some(arch) => arch.clone(),
-        None => {
-            let parsed = parsed_opt.as_ref()?.as_ref().ok()?;
-            if !parsed.wrapped_valid {
-                return None;
-            }
-            build_generation_event(&parsed.wrapped, step_info.timestamp)?
-        }
-    };
-    if jiff::Timestamp::from_second(base_ev.timestamp_seconds).is_err() {
-        return None;
+pub(super) enum LiveTimingState {
+    Parsed {
+        has_error: bool,
+        ttft_seconds: Option<f64>,
+        duration_seconds: Option<f64>,
+        eligible_tps: Option<f64>,
+    },
+    WireErr,
+    NoBlob,
+}
+
+pub(super) struct ExtractedGenPayload {
+    pub(super) turn_uuid: Option<String>,
+    pub(super) request_id: Option<Vec<u8>>,
+    pub(super) has_error: bool,
+    pub(super) generated: bool,
+    pub(super) archived_override: Option<GenerationEvent>,
+    pub(super) partial_event: Option<PartialGenEvent>,
+    pub(super) timing: LiveTimingState,
+}
+
+impl ExtractedGenPayload {
+    pub(super) fn is_non_generated_error(&self) -> bool {
+        self.has_error && !self.generated
     }
-    let (ttft_seconds, duration_seconds, output_tps, status) = match parsed_opt {
+
+    pub(super) fn finalize(
+        self,
+        source_key: &str,
+        generation_idx: i64,
+        step_info: StepGenInfo,
+    ) -> Option<InternalCallRecord> {
+        let base_ev = match self.archived_override {
+            Some(arch) => arch,
+            None => {
+                let partial = self.partial_event?;
+                let timestamp_seconds = partial.embedded_ts.or(step_info.timestamp)?;
+                GenerationEvent {
+                    model: partial.model,
+                    uncached_input_tokens: partial.uncached_input_tokens,
+                    output_tokens: partial.output_tokens,
+                    cached_tokens: partial.cached_tokens,
+                    total_tokens: partial.total_tokens,
+                    timestamp_seconds,
+                }
+            }
+        };
+        if jiff::Timestamp::from_second(base_ev.timestamp_seconds).is_err() {
+            return None;
+        }
+        let (ttft_seconds, duration_seconds, output_tps, status) = match self.timing {
+            LiveTimingState::Parsed {
+                has_error,
+                ttft_seconds,
+                duration_seconds,
+                eligible_tps,
+            } => {
+                let st = classify_step_status_from_flag(step_info.status, has_error);
+                let tps = is_tps_eligible_status(st).then_some(eligible_tps).flatten();
+                (ttft_seconds, duration_seconds, tps, st)
+            }
+            LiveTimingState::WireErr => (None, None, None, StatsCallStatus::Error),
+            LiveTimingState::NoBlob => (None, None, None, StatsCallStatus::Archived),
+        };
+        Some(InternalCallRecord {
+            source_key: source_key.to_string(),
+            generation_idx,
+            timestamp_seconds: base_ev.timestamp_seconds,
+            model: base_ev.model,
+            uncached_input_tokens: base_ev.uncached_input_tokens,
+            cached_tokens: base_ev.cached_tokens,
+            output_tokens: base_ev.output_tokens,
+            total_tokens: base_ev.total_tokens,
+            ttft_seconds,
+            duration_seconds,
+            output_tps,
+            status,
+        })
+    }
+}
+
+pub(super) fn extract_gen_payload(
+    blob: Option<&[u8]>,
+    archived_override: Option<&GenerationEvent>,
+) -> ExtractedGenPayload {
+    match blob.map(parse_outer_blob) {
         Some(Ok(parsed)) => {
-            let st = classify_step_status_from_flag(step_info.status, parsed.has_error);
-            let (t, dur, tps) = if parsed.wrapped_valid {
-                decode_wrapped_timings(&parsed.wrapped, is_tps_eligible_status(st))
+            let generated = parsed.wrapped_valid
+                && parsed.wrapped.present
+                && parsed.wrapped.has_usage
+                && (parsed.wrapped.raw_in != 0
+                    || parsed.wrapped.out_tok != 0
+                    || parsed.wrapped.cached_tok != 0);
+            let partial_event = if archived_override.is_none() && parsed.wrapped_valid {
+                build_partial_generation_event(&parsed.wrapped)
+            } else {
+                None
+            };
+            let (ttft_seconds, duration_seconds, eligible_tps) = if parsed.wrapped_valid {
+                decode_wrapped_timings(&parsed.wrapped, true)
             } else {
                 (None, None, None)
             };
-            (t, dur, tps, st)
+            ExtractedGenPayload {
+                turn_uuid: parsed.turn_uuid.map(str::to_string),
+                request_id: parsed
+                    .wrapped_valid
+                    .then_some(parsed.wrapped.request_id)
+                    .flatten()
+                    .map(<[u8]>::to_vec),
+                has_error: parsed.has_error,
+                generated,
+                archived_override: archived_override.cloned(),
+                partial_event,
+                timing: LiveTimingState::Parsed {
+                    has_error: parsed.has_error,
+                    ttft_seconds,
+                    duration_seconds,
+                    eligible_tps,
+                },
+            }
         }
-        Some(Err(_)) => (None, None, None, StatsCallStatus::Error),
-        None => (None, None, None, StatsCallStatus::Archived),
-    };
-    Some(InternalCallRecord {
-        source_key: source_key.to_string(),
-        generation_idx,
-        timestamp_seconds: base_ev.timestamp_seconds,
-        model: base_ev.model,
-        uncached_input_tokens: base_ev.uncached_input_tokens,
-        cached_tokens: base_ev.cached_tokens,
-        output_tokens: base_ev.output_tokens,
-        total_tokens: base_ev.total_tokens,
-        ttft_seconds,
-        duration_seconds,
-        output_tps,
-        status,
-    })
+        Some(Err(_)) => ExtractedGenPayload {
+            turn_uuid: None,
+            request_id: None,
+            has_error: true,
+            generated: false,
+            archived_override: archived_override.cloned(),
+            partial_event: None,
+            timing: LiveTimingState::WireErr,
+        },
+        None => ExtractedGenPayload {
+            turn_uuid: None,
+            request_id: None,
+            has_error: false,
+            generated: archived_override.is_some(),
+            archived_override: archived_override.cloned(),
+            partial_event: None,
+            timing: LiveTimingState::NoBlob,
+        },
+    }
 }
 
 pub(super) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {

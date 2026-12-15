@@ -87,7 +87,7 @@ pub(super) fn handle_normal_key(code: KeyCode, ctx: &mut NormalKeyCtx<'_>) -> No
             if !export_confirm_warning_fits(ctx.live_size.0, ctx.live_size.1) {
                 ctx.transient_status.set_error(
                     format!(
-                        "Export requires terminal >= {EXPORT_MIN_COLS}x{EXPORT_MIN_ROWS} to display PLAINTEXT warning."
+                        "Export needs >= {EXPORT_MIN_COLS}x{EXPORT_MIN_ROWS} for PLAINTEXT warning."
                     ),
                     Instant::now(),
                 );
@@ -562,9 +562,54 @@ pub(super) fn handle_pending_confirm(
     }
 }
 
+/// Drain any unread raw bytes trapped in the kernel TTY input queue when `crossterm`'s
+/// edge-triggered `mio` loop returns `Event::Resize` before consuming a co-ready `TTY_TOKEN`.
+/// Opens an independent `O_NONBLOCK` file description via `/proc/self/fd/0` (zero `unsafe`,
+/// never alters fd `0` flags or `termios`).
+fn drain_kernel_stdin_nonblocking() -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open("/proc/self/fd/0")
+    else {
+        return false;
+    };
+    let mut saw_quit = false;
+    let mut in_escape = false;
+    let mut buf = [0u8; 256];
+    for _ in 0..16 {
+        match tty.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == 0x03 || b == 0x04 {
+                        saw_quit = true;
+                    } else if b == 0x1b {
+                        in_escape = true;
+                    } else if in_escape {
+                        if b.is_ascii_alphabetic() || b == b'~' {
+                            in_escape = false;
+                        }
+                    } else if b == b'q' {
+                        saw_quit = true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    saw_quit
+}
+
 /// Discard buffered non-quit input events queued while the dashboard was hidden in `TooSmall`.
 /// Returns `true` if a quit key (`Ctrl+C`, `Ctrl+D`, or plain `q`) was encountered.
 pub(super) fn drain_hidden_period_keys() -> bool {
+    let mut saw_quit = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
         match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
@@ -575,12 +620,15 @@ pub(super) fn drain_hidden_period_keys() -> bool {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && k.code == KeyCode::Char('q'));
                 if is_quit {
-                    return true;
+                    saw_quit = true;
                 }
             }
             Ok(_) => {}
             Err(_) => break,
         }
     }
-    false
+    if drain_kernel_stdin_nonblocking() {
+        saw_quit = true;
+    }
+    saw_quit
 }

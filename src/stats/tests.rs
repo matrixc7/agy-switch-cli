@@ -14,7 +14,16 @@ fn decode_generation_event(blob: &[u8], step_ts: Option<i64>) -> Option<Generati
     if !parsed.wrapped_valid {
         return None;
     }
-    build_generation_event(&parsed.wrapped, step_ts)
+    let partial = build_partial_generation_event(&parsed.wrapped)?;
+    let timestamp_seconds = partial.embedded_ts.or(step_ts)?;
+    Some(GenerationEvent {
+        model: partial.model,
+        uncached_input_tokens: partial.uncached_input_tokens,
+        output_tokens: partial.output_tokens,
+        cached_tokens: partial.cached_tokens,
+        total_tokens: partial.total_tokens,
+        timestamp_seconds,
+    })
 }
 
 fn vi(mut value: u64) -> Vec<u8> {
@@ -152,6 +161,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
         to: None,
         recent: None,
         watch: None,
+        extra_dirs: Vec::new(),
     };
     let err = resolve_stats_range_spec(&bad_date, today).unwrap_err();
     assert_eq!(err.exit_code.as_i32(), 2);
@@ -167,6 +177,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
             to: None,
             recent: None,
             watch: None,
+            extra_dirs: Vec::new(),
         };
         assert!(resolve_stats_range_spec(&args, today).is_err());
     }
@@ -180,6 +191,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
         to: Some("2026-11-17".into()),
         recent: None,
         watch: None,
+        extra_dirs: Vec::new(),
     };
     let inv_err = resolve_stats_range_spec(&inverted, today).unwrap_err();
     assert_eq!(inv_err.exit_code.as_i32(), 2);
@@ -193,6 +205,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
         to: None,
         recent: None,
         watch: None,
+        extra_dirs: Vec::new(),
     };
     let resolved = resolve_stats_range_spec(&open_to, today).unwrap();
     assert_eq!(resolved.start_date().unwrap().to_string(), "2026-10-01");
@@ -209,6 +222,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
             to: None,
             recent: None,
             watch: None,
+            extra_dirs: Vec::new(),
         },
         today,
     )
@@ -292,6 +306,7 @@ fn date_range_resolution_validates_strict_ymd_and_rejects_inverted_bounds_withou
                 to: None,
                 recent: None,
                 watch: None,
+                extra_dirs: Vec::new(),
             },
             today,
         )
@@ -945,6 +960,7 @@ fn model_name_filter_allows_new_models_and_redacts_secrets_and_symlink_home_erro
         to: None,
         recent: None,
         watch: None,
+        extra_dirs: Vec::new(),
     };
     let real_stats = collect_token_stats(
         &HeadlessPaths::with_explicit(real_home, tmp.path().join("d"), tmp.path().join("c")),
@@ -1401,9 +1417,10 @@ fn stats_list_recent_cap_archive_budget_and_null_ordinal_pairing() {
     assert_eq!(app_day2.summary.request_count, 1); // rescued from bad-UTF-8 archive row
 
     // Archive row budget enforcement degrades cleanly to `unreadable_databases += 1`
-    let over_arch = collect_token_stats_at_with_budget(
+    let over_arch = collect_token_stats_at_with_budget_and_extra(
         &home,
         StatsSource::App,
+        &[],
         &StatsRangeSpec::AllTime,
         &now,
         1,
@@ -1444,4 +1461,392 @@ fn stats_list_recent_cap_archive_budget_and_null_ordinal_pairing() {
     assert_eq!(capped.total_matching, 505);
     assert_eq!(capped.shown_count, 500);
     assert!(capped.truncated);
+}
+
+#[test]
+fn stats_extra_dirs_validation_shapes_dedup_symlinks_source_scope_and_watch_fingerprint() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let now = jiff::Timestamp::from_second(1_763_400_000)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let ts = 1_763_390_000_u64;
+
+    let seed_db = |conv_dir: &Path, name: &str, out_tok: u64, model: &str| {
+        fs::create_dir_all(conv_dir).unwrap();
+        let conn = Connection::open(conv_dir.join(name)).unwrap();
+        conn.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (1, ?1)",
+            rusqlite::params![make_gen_blob(100, 200, out_tok, 50, Some(ts), model, None)],
+        )
+        .unwrap();
+    };
+
+    // Validation rejects relative, dot-segment, empty, and bare tilde entries without path echo.
+    for bad in [
+        "",
+        "   ",
+        "relative/dir",
+        "./local",
+        "/tmp/../etc/secret_dir_name",
+        "~/../secret_dir_name",
+        "~",
+        "~/",
+    ] {
+        let err = resolve_stats_extra_dirs(&home, &[bad.to_string()], &[]).unwrap_err();
+        assert_eq!(err.exit_code.as_i32(), 2);
+        assert!(!err.message.contains("secret_dir_name"));
+    }
+
+    // Official CLI + App DBs plus two extra-dir shapes (direct & 1-level parent), deep-nested ignored,
+    // base symlink allowed, escaping child symlink ignored.
+    seed_db(
+        &home.join(".gemini/antigravity-cli/conversations"),
+        "cli.db",
+        10,
+        "gemini-4-neon",
+    );
+    seed_db(
+        &home.join(".gemini/antigravity/conversations"),
+        "app.db",
+        20,
+        "gemini-4-neon",
+    );
+    let direct_real = tmp.path().join("direct_real");
+    seed_db(
+        &direct_real.join("conversations"),
+        "d1.db",
+        30,
+        "gemini-4-neon",
+    );
+    let direct_sym = tmp.path().join("direct_sym");
+    symlink(&direct_real, &direct_sym).unwrap();
+
+    let parent_dir = home.join(".config/host/sessions");
+    seed_db(
+        &parent_dir.join("sess-a/conversations"),
+        "s1.db",
+        40,
+        "gemini-4-neon",
+    );
+    // 2-level nested directory MUST NOT be scanned.
+    seed_db(
+        &parent_dir.join("sess-a/nested/conversations"),
+        "deep.db",
+        999,
+        "gemini-4-neon",
+    );
+    // Child symlink pointing outside configured root MUST NOT be followed.
+    let outside = tmp.path().join("outside_escape");
+    seed_db(
+        &outside.join("conversations"),
+        "esc.db",
+        888,
+        "gemini-4-neon",
+    );
+    symlink(&outside, parent_dir.join("escaped_link")).unwrap();
+
+    let extra = resolve_stats_extra_dirs(
+        &home,
+        &[
+            "~/.config/host/sessions".into(),
+            direct_sym.to_string_lossy().into_owned(),
+            // Duplicates official CLI dir and direct_real -> must count once only.
+            "~/.gemini/antigravity-cli".into(),
+            direct_real.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let cli_view = collect_token_stats_at_with_extra_dirs(
+        &home,
+        StatsSource::Cli,
+        &extra,
+        &StatsRangeSpec::AllTime,
+        &now,
+    );
+    assert_eq!(cli_view.databases_scanned, 3);
+    assert_eq!(cli_view.summary.total_output_tokens, 10 + 30 + 40);
+
+    let all_view = collect_token_stats_at_with_extra_dirs(
+        &home,
+        StatsSource::All,
+        &extra,
+        &StatsRangeSpec::AllTime,
+        &now,
+    );
+    assert_eq!(all_view.databases_scanned, 4);
+    assert_eq!(all_view.summary.total_output_tokens, 10 + 20 + 30 + 40);
+
+    let app_view = collect_token_stats_at_with_extra_dirs(
+        &home,
+        StatsSource::App,
+        &extra,
+        &StatsRangeSpec::AllTime,
+        &now,
+    );
+    assert_eq!(app_view.databases_scanned, 1);
+    assert_eq!(app_view.summary.total_output_tokens, 20);
+
+    // Watch fingerprint covers extra_dirs and detects new DB creation under 1-level child dir.
+    let fp1 =
+        watch::compute_stats_watch_fingerprint_with_extra_dirs(&home, StatsSource::Cli, &extra)
+            .unwrap();
+    seed_db(
+        &parent_dir.join("sess-b/conversations"),
+        "s2.db",
+        50,
+        "gemini-4-neon",
+    );
+    let fp2 =
+        watch::compute_stats_watch_fingerprint_with_extra_dirs(&home, StatsSource::Cli, &extra)
+            .unwrap();
+    assert_ne!(fp1, fp2);
+}
+
+#[test]
+fn stats_turn_uuid_pairing_wal_snapshot_and_provider_model_allowlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let conv_dir = home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let now = jiff::Timestamp::from_second(1_763_400_000)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC);
+
+    let turn1 = "11111111-2222-4333-8444-555555555555";
+    let turn2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let mk_step_meta = |ts: u64, turn_u: &str, rid: Option<&[u8]>| -> Vec<u8> {
+        let mut m = pb_bytes(1, &pb_varint(1, ts));
+        m.extend(pb_bytes(12, turn_u.as_bytes()));
+        if let Some(r) = rid {
+            m.extend(pb_bytes(35, r));
+        }
+        m
+    };
+    let mk_gen = |turn_u: &str,
+                  rid: Option<&[u8]>,
+                  raw_in: u64,
+                  out_tok: u64,
+                  model_id: &str,
+                  label: Option<&str>,
+                  err: Option<&str>|
+     -> Vec<u8> {
+        let mut usage = pb_varint(1, 100);
+        if raw_in > 0 {
+            usage.extend(pb_varint(2, raw_in));
+        }
+        if out_tok > 0 {
+            usage.extend(pb_varint(3, out_tok));
+        }
+        if let Some(r) = rid {
+            usage.extend(pb_bytes(7, r));
+        }
+        let mut wrapped = pb_bytes(4, &usage);
+        if !model_id.is_empty() {
+            wrapped.extend(pb_bytes(19, model_id.as_bytes()));
+        }
+        if let Some(lbl) = label {
+            wrapped.extend(pb_bytes(21, lbl.as_bytes()));
+        }
+        let mut outer = pb_bytes(1, &wrapped);
+        outer.extend(pb_bytes(4, turn_u.as_bytes()));
+        if let Some(e) = err {
+            outer.extend(pb_bytes(5, e.as_bytes()));
+        }
+        outer
+    };
+
+    // DB has 1 zero-token error attempt in turn1 (no step_type=15) followed by valid generations in turn1 and turn2.
+    let db_path = conv_dir.join("active.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+         CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO steps VALUES (1, 15, 3, ?1)",
+        rusqlite::params![mk_step_meta(1_763_390_100, turn1, Some(b"req-1"))],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO steps VALUES (2, 15, 3, ?1)",
+        rusqlite::params![mk_step_meta(1_763_390_200, turn2, Some(b"req-2"))],
+    )
+    .unwrap();
+    // gen 0: failed zero-token error attempt in turn1 (no step15 row!)
+    conn.execute(
+        "INSERT INTO gen_metadata VALUES (0, ?1)",
+        rusqlite::params![mk_gen(
+            turn1,
+            None,
+            0,
+            0,
+            "cli-proxy-api/gemini-3.8-flash-high",
+            None,
+            Some("upstream timeout")
+        )],
+    )
+    .unwrap();
+    // gen 1: valid generation in turn1 with provider/model id
+    conn.execute(
+        "INSERT INTO gen_metadata VALUES (1, ?1)",
+        rusqlite::params![mk_gen(
+            turn1,
+            Some(b"req-1"),
+            500,
+            40,
+            "cli-proxy-api/gemini-3.8-flash-high",
+            None,
+            None
+        )],
+    )
+    .unwrap();
+    // gen 2 (tail!): valid generation in turn2 with middle-dot label
+    conn.execute(
+        "INSERT INTO gen_metadata VALUES (2, ?1)",
+        rusqlite::params![mk_gen(
+            turn2,
+            Some(b"req-2"),
+            600,
+            55,
+            "cli-proxy-api/deepseek-v4.1-flash-1017",
+            Some("Proxy · DeepSeek V4.1"),
+            None
+        )],
+    )
+    .unwrap();
+
+    // Verify WAL copy-then-verify succeeds even when the live source DB is written during scan_fn!
+    let live_probe = scan_sqlite_with_retry(&db_path, |ro_conn| {
+        conn.execute("INSERT INTO steps VALUES (99, 14, 3, NULL)", [])?;
+        let cnt: i64 = ro_conn.query_row("SELECT count(*) FROM gen_metadata", [], |r| r.get(0))?;
+        Ok(cnt)
+    });
+    assert!(matches!(live_probe, Probe::Ready(3)));
+    drop(conn);
+
+    let list = collect_token_stats_list_at(&home, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
+    assert_eq!(list.items.len(), 2, "tail generation must not be dropped");
+    assert_eq!(list.items[0].timestamp, 1_763_390_200);
+    assert_eq!(list.items[0].model, "Proxy · DeepSeek V4.1");
+    assert_eq!(list.items[0].output_tokens, 55);
+    assert_eq!(list.items[1].timestamp, 1_763_390_100);
+    assert_eq!(list.items[1].model, "cli-proxy-api/gemini-3.8-flash-high");
+    assert_eq!(list.items[1].output_tokens, 40);
+
+    // Unsafe path/extension/multi-slash model strings still collapse to Unknown.
+    for bad in [
+        "fixtures/private.db",
+        "dir/secret.json",
+        "a/b/c",
+        "../escape/model",
+        "https://example.com/m",
+    ] {
+        assert_eq!(classify_model_name(bad), ModelNameClass::RejectedUntrusted);
+    }
+    assert_eq!(
+        classify_model_name("cli-proxy-api/gemini-3.8-flash-high"),
+        ModelNameClass::Valid("cli-proxy-api/gemini-3.8-flash-high".into())
+    );
+    assert_eq!(
+        classify_model_name("Provider · Gemini 4 Neon (High)"),
+        ModelNameClass::Valid("Provider · Gemini 4 Neon (High)".into())
+    );
+}
+
+#[test]
+fn stats_narrow_60_col_layout_and_unreadable_notice_fit_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let conv_dir = home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let ts = 1_763_390_000_u64;
+    let now = jiff::Timestamp::from_second(1_763_400_000)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let conn = Connection::open(conv_dir.join("ok.db")).unwrap();
+    conn.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO gen_metadata VALUES (1, ?1)",
+        rusqlite::params![make_gen_blob(
+            1_000,
+            24_000,
+            2_500,
+            100_000,
+            Some(ts),
+            "gemini-4-neon",
+            Some("Gemini 4 Neon (XHigh)")
+        )],
+    )
+    .unwrap();
+    drop(conn);
+    fs::write(conv_dir.join("corrupt.db"), b"not-sqlite").unwrap();
+
+    let summary = collect_token_stats_at(&home, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
+    assert_eq!(summary.unreadable_databases, 1);
+    let sum_60 = summary.render_human_for_width(Some(60));
+    assert!(sum_60.lines().all(|l| UnicodeWidthStr::width(l) <= 60));
+    assert!(sum_60.contains("Note   : 1 database(s) skipped"));
+    assert!(sum_60.contains("Reqs") && sum_60.contains("Hit%") && sum_60.contains("Total"));
+    assert!(!sum_60.contains("Cached   Hit%"));
+    let sum_80 = summary.render_human_for_width(Some(80));
+    assert!(sum_80.contains("Cached") && sum_80.contains("Output"));
+
+    let list = collect_token_stats_list_at(&home, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
+    assert_eq!(list.unreadable_databases, 1);
+    let list_60 = list.render_human_for_width(Some(60));
+    assert!(list_60.lines().all(|l| UnicodeWidthStr::width(l) <= 60));
+    assert!(list_60.contains("Note   : 1 database(s) skipped"));
+    assert!(list_60.contains("Time") && list_60.contains("Dur") && list_60.contains("St"));
+    assert!(!list_60.contains("TTFT") && !list_60.contains("TPS"));
+    let list_full = list.render_human_for_width(None);
+    assert!(list_full.contains("TTFT") && list_full.contains("TPS"));
+}
+
+#[test]
+fn pair_steps_by_unique_request_id_across_reordered_turn_and_missing_gen_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&dir).unwrap();
+    let (ts0, tz) = (1_763_390_000_i64, jiff::tz::TimeZone::UTC);
+    let ts = jiff::Timestamp::from_second(ts0 + 999).unwrap();
+    let now = ts.to_zoned(tz);
+    let conn = Connection::open(dir.join("reordered.db")).unwrap();
+    let ddl = "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);";
+    conn.execute_batch(ddl).unwrap();
+    let ins_s = "INSERT INTO steps VALUES (?1, 15, ?2, ?3)";
+    let ins_g = "INSERT INTO gen_metadata VALUES (?1, ?2)";
+    for (i, st, dt, stu, srid, gtu, grid, out) in [
+        (1i64, 3i64, 100u64, "t1", b"ra", Some("t1"), b"rb", 53u64),
+        (2, 6, 200, "t1", b"rb", Some("t1"), b"ra", 42),
+        (3, 3, 300, "t2", b"rc", None, b"rc", 65),
+    ] {
+        let mut m = pb_bytes(1, &pb_varint(1, ts0 as u64 + dt));
+        m.extend(pb_bytes(12, stu.as_bytes()));
+        m.extend(pb_bytes(35, srid));
+        conn.execute(ins_s, rusqlite::params![i, st, m]).unwrap();
+        let u = [pb_varint(1, 100), pb_varint(3, out), pb_bytes(7, grid)].concat();
+        let w = [pb_bytes(4, &u), pb_bytes(19, b"gemini-4-neon")].concat();
+        let mut g = pb_bytes(1, &w);
+        if let Some(t) = gtu {
+            g.extend(pb_bytes(4, t.as_bytes()));
+        }
+        conn.execute(ins_g, rusqlite::params![i, g]).unwrap();
+    }
+    drop(conn);
+    let all = StatsRangeSpec::AllTime;
+    let r = collect_token_stats_list_at(tmp.path(), StatsSource::Cli, &all, &now);
+    let f = |x: &StatsCallRecordDto| (x.timestamp - ts0, x.output_tokens, x.status);
+    let got: Vec<_> = r.items.iter().map(f).collect();
+    use StatsCallStatus::{Canceled, Ok};
+    assert_eq!(got, [(300, 65, Ok), (200, 53, Canceled), (100, 42, Ok)]);
 }

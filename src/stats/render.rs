@@ -1,12 +1,34 @@
 use super::*;
 
+const NARROW_STATS_MAX_COLS: usize = 80;
+
+pub(super) fn insert_unreadable_notice(lines: &mut Vec<String>, unreadable_databases: u64) {
+    if unreadable_databases > 0 {
+        let note = format!(
+            "Note   : {} database(s) skipped (unreadable or busy during scan).",
+            format_u64_commas(unreadable_databases)
+        );
+        let pos = lines.len().min(2);
+        lines.insert(pos, note);
+    }
+}
+
 pub(super) fn format_source_header_line(
     source: StatsSource,
-    db_count_str: &str,
-    latest_str: &str,
+    has_extra_dirs: bool,
+    databases_scanned: u64,
+    last_activity: Option<i64>,
+    tz: &jiff::tz::TimeZone,
     max_cols: Option<usize>,
 ) -> String {
+    let latest_str = last_activity
+        .map(|sec| format_local_ts(sec, tz, "%Y-%m-%d %H:%M"))
+        .unwrap_or_else(|| "—".to_string());
+    let db_count_str = format_u64_commas(databases_scanned);
     let suffix = format!(" · {db_count_str} db(s) · latest {latest_str}");
+    if has_extra_dirs {
+        return format!("Source : {}{suffix}", source.as_str());
+    }
     let full_line = format!("Source : {}{suffix}", source.human_header_label());
     if max_cols.is_some_and(|cols| UnicodeWidthStr::width(full_line.as_str()) > cols) {
         format!("Source : {}{suffix}", source.as_str())
@@ -40,20 +62,12 @@ pub(super) fn max_col_width<T>(rows: &[T], min_w: usize, f: impl Fn(&T) -> &str)
 }
 
 pub(super) fn start_stats_human_lines(
-    source: StatsSource,
-    databases_scanned: u64,
-    last_activity: Option<i64>,
+    source_line: String,
     range_human: &str,
-    tz: &jiff::tz::TimeZone,
-    max_cols: Option<usize>,
     heading: String,
 ) -> Vec<String> {
-    let latest_str = last_activity
-        .map(|sec| format_local_ts(sec, tz, "%Y-%m-%d %H:%M"))
-        .unwrap_or_else(|| "—".to_string());
-    let db_count_str = format_u64_commas(databases_scanned);
     vec![
-        format_source_header_line(source, &db_count_str, &latest_str, max_cols),
+        source_line,
         format!("Range  : {range_human}"),
         String::new(),
         heading,
@@ -78,12 +92,15 @@ impl StatsViewDto {
 
     pub fn render_human_for_width(&self, max_cols: Option<usize>) -> String {
         let mut lines = start_stats_human_lines(
-            self.source,
-            self.databases_scanned,
-            self.last_activity,
+            format_source_header_line(
+                self.source,
+                self.has_extra_dirs,
+                self.databases_scanned,
+                self.last_activity,
+                &self.tz,
+                max_cols,
+            ),
             &self.range_human,
-            &self.tz,
-            max_cols,
             "Summary".to_string(),
         );
         let left_total_in = format_compact_tokens(self.summary.total_input_tokens);
@@ -164,6 +181,58 @@ impl StatsViewDto {
         lines.push("Models (sorted by total tokens)".to_string());
         if self.models.is_empty() {
             lines.push("  (no token usage recorded in selected range)".to_string());
+        } else if let Some(cols) = max_cols.filter(|&c| c < NARROW_STATS_MAX_COLS) {
+            let num_rows: Vec<[String; 4]> = self
+                .models
+                .iter()
+                .map(|m| {
+                    [
+                        format_u64_commas(m.request_count),
+                        format_short_tokens(m.total_input_tokens),
+                        format_hit_tenths(m.hit_tenths),
+                        format_short_tokens(m.total_tokens),
+                    ]
+                })
+                .collect();
+            let mins = [4usize, 5, 4, 5];
+            let w: [usize; 4] =
+                std::array::from_fn(|i| max_col_width(&num_rows, mins[i], |r| &r[i]));
+            let nums_sum: usize = w.iter().sum();
+            let gap = if cols >= 2 + 8 + nums_sum + 12 {
+                "  "
+            } else {
+                " "
+            };
+            let fixed = 2 + 4 * gap.len() + nums_sum;
+            let max_model_cap = cols
+                .saturating_sub(fixed)
+                .clamp(8, MAX_HUMAN_MODEL_COL_WIDTH);
+            let names: Vec<(String, usize)> = self
+                .models
+                .iter()
+                .map(|m| truncate_display_width(&terminal_text(&m.model), max_model_cap))
+                .collect();
+            let model_w = names
+                .iter()
+                .map(|(_, nw)| *nw)
+                .max()
+                .unwrap_or(0)
+                .max(12usize.min(max_model_cap));
+            let fmt_row = |name: &str, cols_txt: [&str; 4]| {
+                let mut line = format!("  {}", pad_right_display_width(name, model_w));
+                for (i, cell) in cols_txt.into_iter().enumerate() {
+                    let _ = write!(line, "{gap}{}", pad_left_display_width(cell, w[i]));
+                }
+                line
+            };
+            lines.push(fmt_row("Model", ["Reqs", "Input", "Hit%", "Total"]));
+            lines.push(format!(
+                "  {}",
+                "─".repeat(model_w + 4 * gap.len() + nums_sum)
+            ));
+            for ((name, _), nums) in names.iter().zip(num_rows.iter()) {
+                lines.push(fmt_row(name, std::array::from_fn(|i| nums[i].as_str())));
+            }
         } else {
             let build_num_rows = |short: bool| -> Vec<[String; 6]> {
                 let fmt_tok = if short {
@@ -247,6 +316,7 @@ impl StatsViewDto {
                 lines.push(fmt_row(name, std::array::from_fn(|i| nums[i].as_str())));
             }
         }
+        insert_unreadable_notice(&mut lines, self.unreadable_databases);
         finish_stats_human_lines(lines, max_cols)
     }
 }
@@ -277,16 +347,77 @@ impl StatsListViewDto {
             format!("Requests (newest first, showing {})", self.shown_count)
         };
         let mut lines = start_stats_human_lines(
-            self.source,
-            self.databases_scanned,
-            self.last_activity,
+            format_source_header_line(
+                self.source,
+                self.has_extra_dirs,
+                self.databases_scanned,
+                self.last_activity,
+                &self.tz,
+                max_cols,
+            ),
             &self.range_human,
-            &self.tz,
-            max_cols,
             heading,
         );
         if self.items.is_empty() {
             lines.push("  (no token usage recorded in selected range)".to_string());
+        } else if let Some(cols) = max_cols.filter(|&c| c < NARROW_STATS_MAX_COLS) {
+            // Reduced 7-column narrow list: [Time, Model, In, Hit%, Out, Dur, St]
+            let rows: Vec<[String; 6]> = self
+                .items
+                .iter()
+                .map(|it| {
+                    [
+                        format_local_ts(it.timestamp, &self.tz, "%m-%d %H:%M"),
+                        format_short_tokens(it.total_input_tokens),
+                        format_hit_tenths(it.hit_tenths),
+                        format_short_tokens(it.output_tokens),
+                        format_list_duration_cell(it.duration_seconds),
+                        it.status.short_label().to_string(),
+                    ]
+                })
+                .collect();
+            let mins = [4usize, 2, 4, 3, 3, 2];
+            let w: [usize; 6] = std::array::from_fn(|i| max_col_width(&rows, mins[i], |r| &r[i]));
+            let non_model: usize = w.iter().sum();
+            let gap = if cols >= 2 + 12 + non_model + 12 {
+                "  "
+            } else {
+                " "
+            };
+            let max_model_cap = cols
+                .saturating_sub(2 + 6 * gap.len() + non_model)
+                .clamp(6, 32);
+            let models: Vec<(String, usize)> = self
+                .items
+                .iter()
+                .map(|it| truncate_display_width(&terminal_text(&it.model), max_model_cap))
+                .collect();
+            let model_w = models
+                .iter()
+                .map(|(_, mw)| *mw)
+                .max()
+                .unwrap_or(0)
+                .max(8usize.min(max_model_cap));
+            let fmt_row = |model: &str, c: [&str; 6]| {
+                format!(
+                    "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
+                    pad_right_display_width(c[0], w[0]),
+                    pad_right_display_width(model, model_w),
+                    pad_left_display_width(c[1], w[1]),
+                    pad_left_display_width(c[2], w[2]),
+                    pad_left_display_width(c[3], w[3]),
+                    pad_left_display_width(c[4], w[4]),
+                    c[5],
+                )
+            };
+            lines.push(fmt_row("Model", ["Time", "In", "Hit%", "Out", "Dur", "St"]));
+            lines.push(format!(
+                "  {}",
+                "─".repeat(non_model + model_w + 6 * gap.len())
+            ));
+            for ((m_name, _), r) in models.iter().zip(rows.iter()) {
+                lines.push(fmt_row(m_name, std::array::from_fn(|i| r[i].as_str())));
+            }
         } else {
             let year_of = |sec: i64| {
                 jiff::Timestamp::from_second(sec)
@@ -385,6 +516,7 @@ impl StatsListViewDto {
                 lines.push(fmt_row(m_name, std::array::from_fn(|i| r[i].as_str())));
             }
         }
+        insert_unreadable_notice(&mut lines, self.unreadable_databases);
         finish_stats_human_lines(lines, max_cols)
     }
 }

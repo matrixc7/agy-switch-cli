@@ -474,22 +474,53 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
             "Arrow + Tab did not return to summary view:\n{back_txt}"
         );
 
-        // Shrink to 80x15 -> shows 80x16 too-small prompt and blocks Tab view toggle;
-        // resize to 80x16 -> renders readable Summary with Live bar still on summary view.
+        // Shrink to 60x15 -> shows 60x16 too-small prompt and blocks Tab view toggle;
+        // resize to 60x16 -> renders reduced Summary with compact Live bar still on summary view,
+        // then Tab switches to reduced 7-col List view, and 59x16 triggers too-small prompt.
         screen.clear();
-        pty.resize(80, 15);
-        let small_watch = pty.wait_for_text(&mut screen, "Too small 80x15", 80);
-        assert!(small_watch.contains("need 80x16"));
+        pty.resize(60, 15);
+        let small_watch = pty.wait_for_text(&mut screen, "Too small 60x15", 80);
+        assert!(small_watch.contains("need 60x16"));
         pty.send(b"\t");
         screen.clear();
-        pty.resize(80, 16);
-        let min_watch = pty.wait_for_text(&mut screen, "Live [summary]: every 1s", 80);
+        pty.resize(60, 16);
+        let min_watch = pty.wait_for_text(&mut screen, "Live [summary] 1s", 80);
         assert!(
-            min_watch.contains("Live [summary]: every 1s")
+            min_watch.contains("Live [summary] 1s")
                 && min_watch.contains("Total input")
-                && min_watch.contains("TTFT"),
-            "80x16 watch view did not preserve summary metrics:\n{min_watch}"
+                && min_watch.contains("TTFT")
+                && min_watch.contains("Hit%")
+                && min_watch.contains("Gemini 4 Carbon")
+                && !min_watch.contains("Cached   Hit%"),
+            "60x16 watch view did not show 5-col model table header and row:\n{min_watch}"
         );
+        screen.clear();
+        pty.send(b"\t");
+        let narrow_list = pty.wait_for_text(&mut screen, "Live [list] 1s", 80);
+        assert!(
+            narrow_list.contains("Live [list] 1s")
+                && narrow_list.contains("Dur")
+                && !narrow_list.contains("TTFT"),
+            "60x16 list view did not use reduced narrow columns:\n{narrow_list}"
+        );
+        screen.clear();
+        pty.resize(60, 20);
+        pty.wait_for_text(&mut screen, "Live [list] 1s", 80);
+        screen.clear();
+        pty.send(b"\t");
+        let narrow_sum = pty.wait_for_text(&mut screen, "Hit%", 80);
+        assert!(
+            narrow_sum.contains("Live [summary] 1s")
+                && narrow_sum.contains("Models (sorted by total tokens)")
+                && narrow_sum.contains("Hit%")
+                && narrow_sum.contains("Gemini 4 Carbon")
+                && !narrow_sum.contains("Cached   Hit%"),
+            "60x20 summary view did not preserve full 5-col layout:\n{narrow_sum}"
+        );
+        screen.clear();
+        pty.resize(59, 16);
+        let narrow_small = pty.wait_for_text(&mut screen, "Too small 59x16", 80);
+        assert!(narrow_small.contains("need 60x16"));
 
         // Press `q` -> clean exit 0, alt screen exited, and ECHO/ICANON restored
         screen.clear();
@@ -621,4 +652,167 @@ fn stats_cleared_canceled_interrupted_cli_contract() {
     for tok in [" ok", " clr", " err", " canc", " intr", " 120 ", " 60 "] {
         assert!(txt.contains(tok), "missing `{tok}` in stats list:\n{txt}");
     }
+}
+
+#[cfg(feature = "stats")]
+#[test]
+fn stats_cli_extra_dirs_config_flag_and_unreadable_notice() {
+    use common::stats_fixture::{make_gen_blob, open_live_conv_db, GenBlobSpec};
+
+    let env = IsolatedEnv::new();
+    let ts = 1_763_390_000_u64;
+    let seed = |conv_dir: &std::path::Path, name: &str, out_tok: u64| {
+        fs::create_dir_all(conv_dir).unwrap();
+        let conn = open_live_conv_db(&conv_dir.join(name));
+        let blob = make_gen_blob(GenBlobSpec {
+            in_t: 300,
+            cache_t: 50,
+            out_t: out_tok,
+            ts,
+            ttft_s: 2,
+            stream_s: 3,
+            model_id: b"cli-proxy-api/gemini-3.8-flash-high",
+            display_name: b"",
+        });
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    };
+
+    seed(
+        &env.home.join(".gemini/antigravity-cli/conversations"),
+        "official.db",
+        10,
+    );
+    let host_sessions = env.home.join(".config/host-sessions");
+    seed(&host_sessions.join("s1/conversations"), "extra1.db", 25);
+    let direct_extra = env._tmp.path().join("direct_extra_secret_dir");
+    seed(&direct_extra.join("conversations"), "extra2.db", 40);
+    fs::write(direct_extra.join("conversations/corrupt.db"), b"broken").unwrap();
+
+    fs::create_dir_all(&env.data_dir).unwrap();
+    fs::write(
+        env.data_dir.join("config.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "stats": { "extra_dirs": ["~/.config/host-sessions"] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = env
+        .cli_cmd()
+        .args([
+            "--json",
+            "stats",
+            "summary",
+            "--range",
+            "all",
+            "--extra-dir",
+            direct_extra.to_str().unwrap(),
+            "--extra-dir",
+            "~/.gemini/antigravity-cli",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let raw_out = String::from_utf8_lossy(&out.stdout);
+    assert!(!raw_out.contains("direct_extra_secret_dir"));
+    let j: serde_json::Value = serde_json::from_str(&raw_out).unwrap();
+    assert_eq!(j["schema_version"], 1);
+    assert_eq!(j["databases_scanned"], 3);
+    assert_eq!(j["unreadable_databases"], 1);
+    assert_eq!(j["summary"]["total_output_tokens"], 75);
+    assert_eq!(
+        j["models"][0]["model"],
+        "cli-proxy-api/gemini-3.8-flash-high"
+    );
+
+    // `--source app` excludes extra dirs.
+    let app_out = env
+        .cli_cmd()
+        .args([
+            "--json",
+            "stats",
+            "summary",
+            "--source",
+            "app",
+            "--range",
+            "all",
+            "--extra-dir",
+            direct_extra.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(app_out.status.code(), Some(0));
+    let app_j: serde_json::Value = serde_json::from_slice(&app_out.stdout).unwrap();
+    assert_eq!(app_j["databases_scanned"], 0);
+
+    // Human output surfaces sanitized unreadable notice without echoing extra directory paths.
+    let human = env
+        .cli_cmd()
+        .args([
+            "stats",
+            "summary",
+            "--range",
+            "all",
+            "--extra-dir",
+            direct_extra.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0));
+    let htxt = String::from_utf8_lossy(&human.stdout);
+    assert!(htxt.contains("Note   : 1 database(s) skipped"));
+    assert!(!htxt.contains("direct_extra_secret_dir"));
+
+    // Invalid relative `--extra-dir` fails with exit code 2 and zero path echo.
+    let bad = env
+        .cli_cmd()
+        .args(["stats", "summary", "--extra-dir", "relative/secret_rel_dir"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("secret_rel_dir"));
+}
+
+#[cfg(feature = "stats")]
+#[test]
+fn stats_fails_closed_when_config_file_unreadable() {
+    let env = IsolatedEnv::new();
+    let extra = env._tmp.path().join("extra_cfg_secret");
+    fs::create_dir_all(extra.join("conversations")).unwrap();
+    let conn = common::stats_fixture::open_live_conv_db(&extra.join("conversations/s.db"));
+    drop(conn);
+    let data = env._tmp.path().join("secret_cfg_store_dir");
+    let run = |a: &[&str]| env.cli_cmd_with_data_dir(&data).args(a).output().unwrap();
+    let dbs = |o: &std::process::Output| {
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["databases_scanned"]
+            .as_u64()
+    };
+
+    let no_cfg = run(&["--json", "stats", "summary", "--range", "all"]);
+    assert_eq!((no_cfg.status.code(), dbs(&no_cfg)), (Some(0), Some(0)));
+
+    fs::create_dir_all(&data).unwrap();
+    let cfg = data.join("config.json");
+    let body = format!(
+        r#"{{"schema_version":1,"stats":{{"extra_dirs":[{:?}]}}}}"#,
+        extra.to_str().unwrap()
+    );
+    fs::write(&cfg, body).unwrap();
+    let ok_cfg = run(&["--json", "stats", "summary", "--range", "all"]);
+    assert_eq!((ok_cfg.status.code(), dbs(&ok_cfg)), (Some(0), Some(1)));
+
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&cfg).is_err() {
+        let locked = run(&["stats", "summary", "--range", "all"]);
+        let err = String::from_utf8_lossy(&locked.stderr);
+        assert_eq!(locked.status.code(), Some(1));
+        assert!(err.contains("Cannot read `config.json`") && !err.contains("secret_cfg_store_dir"));
+    }
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
 }

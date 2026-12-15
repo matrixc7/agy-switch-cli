@@ -96,6 +96,7 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
         backend,
         explicit_file_backend,
         now_unix,
+        ..
     } = *ctx;
     let mut effective_now = now_unix;
     let mut refreshed_active_id: Option<String> = None;
@@ -292,6 +293,7 @@ async fn handle_refresh(ctx: &CommandCtx<'_>, args: &RefreshArgs) -> CliResult<i
         backend,
         explicit_file_backend,
         now_unix,
+        ..
     } = *ctx;
     if paths.slot_kind.is_app() {
         return Err(CliError::usage(
@@ -337,7 +339,7 @@ async fn handle_refresh(ctx: &CommandCtx<'_>, args: &RefreshArgs) -> CliResult<i
 
 async fn handle_stats(ctx: &CommandCtx<'_>, sub: &StatsCommand) -> CliResult<i32> {
     #[cfg(not(feature = "stats"))]
-    let _ = (ctx, sub);
+    let _ = (ctx.stats_extra_dirs, sub);
     #[cfg(feature = "stats")]
     let (cli, paths) = (ctx.cli, ctx.paths);
     #[cfg(feature = "stats")]
@@ -346,22 +348,35 @@ async fn handle_stats(ctx: &CommandCtx<'_>, sub: &StatsCommand) -> CliResult<i32
             StatsCommand::Summary(a) => (a, crate::stats::watch::StatsWatchView::Summary),
             StatsCommand::List(a) => (a, crate::stats::watch::StatsWatchView::List),
         };
+        let config_extra_dirs = ctx.stats_extra_dirs;
         if let Some(interval_secs) = args.watch {
             if cli.json {
                 return Err(CliError::usage(
                     "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
                 ));
             }
-            crate::stats::watch::run_stats_watch(paths, args, view_kind, interval_secs).await?;
+            crate::stats::watch::run_stats_watch_with_extra_dirs(
+                paths,
+                args,
+                config_extra_dirs,
+                view_kind,
+                interval_secs,
+            )
+            .await?;
         } else if view_kind == crate::stats::watch::StatsWatchView::Summary {
-            let view = crate::stats::collect_token_stats(paths, args)?;
+            let view =
+                crate::stats::collect_token_stats_with_extra_dirs(paths, args, config_extra_dirs)?;
             if cli.json {
                 print_json(&view)?;
             } else {
                 println!("{}", view.render_human());
             }
         } else {
-            let view = crate::stats::collect_token_stats_list(paths, args)?;
+            let view = crate::stats::collect_token_stats_list_with_extra_dirs(
+                paths,
+                args,
+                config_extra_dirs,
+            )?;
             if cli.json {
                 print_json(&view)?;
             } else {

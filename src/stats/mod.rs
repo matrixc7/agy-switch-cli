@@ -1,4 +1,5 @@
 mod aggregate;
+mod extra_dirs;
 mod render;
 mod sqlite;
 #[cfg(test)]
@@ -16,7 +17,11 @@ use crate::store::fs_atomic::map_io_error;
 use crate::terminal::{
     detect_stdout_terminal_cols, pad_right_display_width, terminal_text, truncate_display_width,
 };
-pub use aggregate::{collect_token_stats_at, collect_token_stats_list_at};
+pub use aggregate::{
+    collect_token_stats_at, collect_token_stats_at_with_extra_dirs, collect_token_stats_list_at,
+    collect_token_stats_list_at_with_extra_dirs,
+};
+pub use extra_dirs::resolve_stats_extra_dirs;
 pub use render::{format_compact_tokens, format_u64_commas};
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
@@ -460,40 +465,57 @@ pub struct StatsViewDto {
     range_human: String,
     #[serde(skip)]
     tz: jiff::tz::TimeZone,
+    #[serde(skip)]
+    has_extra_dirs: bool,
 }
 
 pub(crate) fn collect_token_stats_with_now(
     paths: &HeadlessPaths,
     args: &StatsArgs,
+    extra_dirs: &[PathBuf],
     now: &jiff::Zoned,
 ) -> CliResult<StatsViewDto> {
     verify_stats_root_dir_no_path_echo(&paths.home_dir, "Home")?;
     let range_spec = resolve_stats_range_spec(args, now.date())?;
     let source = StatsSource::from(args.effective_source());
-    Ok(collect_token_stats_at(
+    Ok(collect_token_stats_at_with_extra_dirs(
         &paths.home_dir,
         source,
+        extra_dirs,
         &range_spec,
         now,
     ))
 }
 
 pub fn collect_token_stats(paths: &HeadlessPaths, args: &StatsArgs) -> CliResult<StatsViewDto> {
+    collect_token_stats_with_extra_dirs(paths, args, &[])
+}
+
+pub fn collect_token_stats_with_extra_dirs(
+    paths: &HeadlessPaths,
+    args: &StatsArgs,
+    config_extra_dirs: &[String],
+) -> CliResult<StatsViewDto> {
+    verify_stats_root_dir_no_path_echo(&paths.home_dir, "Home")?;
+    let extra_dirs =
+        resolve_stats_extra_dirs(&paths.home_dir, config_extra_dirs, &args.extra_dirs)?;
     let now = jiff::Zoned::now();
-    collect_token_stats_with_now(paths, args, &now)
+    collect_token_stats_with_now(paths, args, &extra_dirs, &now)
 }
 
 pub(crate) fn collect_token_stats_list_with_now(
     paths: &HeadlessPaths,
     args: &StatsArgs,
+    extra_dirs: &[PathBuf],
     now: &jiff::Zoned,
 ) -> CliResult<StatsListViewDto> {
     verify_stats_root_dir_no_path_echo(&paths.home_dir, "Home")?;
     let range_spec = resolve_stats_list_range_spec(args, now.date())?;
     let source = StatsSource::from(args.effective_source());
-    Ok(collect_token_stats_list_at(
+    Ok(collect_token_stats_list_at_with_extra_dirs(
         &paths.home_dir,
         source,
+        extra_dirs,
         &range_spec,
         now,
     ))
@@ -503,8 +525,19 @@ pub fn collect_token_stats_list(
     paths: &HeadlessPaths,
     args: &StatsArgs,
 ) -> CliResult<StatsListViewDto> {
+    collect_token_stats_list_with_extra_dirs(paths, args, &[])
+}
+
+pub fn collect_token_stats_list_with_extra_dirs(
+    paths: &HeadlessPaths,
+    args: &StatsArgs,
+    config_extra_dirs: &[String],
+) -> CliResult<StatsListViewDto> {
+    verify_stats_root_dir_no_path_echo(&paths.home_dir, "Home")?;
+    let extra_dirs =
+        resolve_stats_extra_dirs(&paths.home_dir, config_extra_dirs, &args.extra_dirs)?;
     let now = jiff::Zoned::now();
-    collect_token_stats_list_with_now(paths, args, &now)
+    collect_token_stats_list_with_now(paths, args, &extra_dirs, &now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -598,4 +631,6 @@ pub struct StatsListViewDto {
     range_human: String,
     #[serde(skip)]
     tz: jiff::tz::TimeZone,
+    #[serde(skip)]
+    has_extra_dirs: bool,
 }

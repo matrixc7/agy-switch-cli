@@ -1,6 +1,7 @@
 use super::aggregate::{local_date_in_range, CandidateDb, StatsAggregator};
 use super::wire::{
-    classify_model_name, decode_live_record, step_timestamp, ModelNameClass, StepGenInfo,
+    classify_model_name, decode_step_meta_fields, extract_gen_payload, ExtractedGenPayload,
+    ModelNameClass, StepGenInfo, StepRowMeta,
 };
 use super::*;
 
@@ -225,10 +226,12 @@ pub(super) fn snapshot_retry_sleep(attempt: usize) {
 }
 
 /// Hybrid zero-write read-only SQLite opener (Option C):
-/// - Closed databases without `-wal`/`-shm`/`-journal` sidecars open zero-copy via `mode=ro&immutable=1`.
+/// - Closed databases without `-wal`/`-shm`/`-journal` sidecars open zero-copy via `mode=ro&immutable=1`
+///   and compare source fingerprints after scanning.
 /// - Live databases with any sidecar copy the main DB plus `-wal`/`-journal` (never source `-shm`)
-///   into a private `0700` temp dir (`Drop`-cleaned) so SQLite WAL/journal recovery never touches the source dir.
-/// - Source cohort fingerprints are compared before and after with short bounded backoff retries.
+///   into a private `0700` temp dir (`Drop`-cleaned), immediately verify source cohort fingerprints
+///   against the pre-copy baseline to ensure an untorn snapshot, and then scan the private copy
+///   independently of subsequent live source writes.
 pub(super) fn scan_sqlite_with_retry<T, F>(db_path: &Path, mut scan_fn: F) -> Probe<T>
 where
     F: FnMut(&Connection) -> Result<T, rusqlite::Error>,
@@ -243,60 +246,74 @@ where
         let has_sidecars =
             before_fp.wal.is_some() || before_fp.shm.is_some() || before_fp.journal.is_some();
 
-        let (_temp_dir, conn_res) = if !has_sidecars {
+        if !has_sidecars {
             let uri = encode_sqlite_immutable_uri(db_path);
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            (None, Connection::open_with_flags(&uri, flags))
-        } else {
-            let Ok(temp_dir) = PrivateTempDir::create() else {
-                return Probe::Unreadable;
-            };
-            let dst_main = temp_dir.path().join("db.sqlite");
-            let copy_res = (|| -> io::Result<()> {
-                copy_regular_file_0600(db_path, &dst_main)?;
-                for (present, suffix) in [
-                    (before_fp.wal.is_some(), "-wal"),
-                    (before_fp.journal.is_some(), "-journal"),
-                ] {
-                    if present {
-                        copy_regular_file_0600(
-                            &append_suffix(db_path, suffix),
-                            &temp_dir.path().join(format!("db.sqlite{suffix}")),
-                        )?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(err) = copy_res {
-                drop(temp_dir);
-                if can_retry
-                    && (err.kind() == io::ErrorKind::NotFound
-                        || !cohort_matches(db_path, &before_fp))
-                {
-                    snapshot_retry_sleep(attempt);
-                    continue;
-                }
-                return Probe::Unreadable;
+            let scan_res = Connection::open_with_flags(&uri, flags).and_then(|conn| {
+                configure_readonly_conn(&conn)?;
+                scan_fn(&conn)
+            });
+            let unchanged = cohort_matches(db_path, &before_fp);
+            match scan_res {
+                Ok(val) if unchanged => return Probe::Ready(val),
+                _ if can_retry && !unchanged => snapshot_retry_sleep(attempt),
+                _ => return Probe::Unreadable,
             }
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let opened = Connection::open_with_flags(&dst_main, flags);
-            (Some(temp_dir), opened)
-        };
+            continue;
+        }
 
-        let scan_res = conn_res.and_then(|conn| {
+        let Ok(temp_dir) = PrivateTempDir::create() else {
+            return Probe::Unreadable;
+        };
+        let dst_main = temp_dir.path().join("db.sqlite");
+        let copy_res = (|| -> io::Result<()> {
+            copy_regular_file_0600(db_path, &dst_main)?;
+            for (present, suffix) in [
+                (before_fp.wal.is_some(), "-wal"),
+                (before_fp.journal.is_some(), "-journal"),
+            ] {
+                if present {
+                    copy_regular_file_0600(
+                        &append_suffix(db_path, suffix),
+                        &temp_dir.path().join(format!("db.sqlite{suffix}")),
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            drop(temp_dir);
+            if can_retry
+                && (err.kind() == io::ErrorKind::NotFound || !cohort_matches(db_path, &before_fp))
+            {
+                snapshot_retry_sleep(attempt);
+                continue;
+            }
+            return Probe::Unreadable;
+        }
+        // Verify source stability right after copying: once untorn in `temp_dir`, subsequent live
+        // source writes cannot affect our private copy during the SQLite scan.
+        if !cohort_matches(db_path, &before_fp) {
+            drop(temp_dir);
+            if can_retry {
+                snapshot_retry_sleep(attempt);
+                continue;
+            }
+            return Probe::Unreadable;
+        }
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let scan_res = Connection::open_with_flags(&dst_main, flags).and_then(|conn| {
             configure_readonly_conn(&conn)?;
             scan_fn(&conn)
         });
-        drop(_temp_dir);
-
-        let unchanged = cohort_matches(db_path, &before_fp);
-        match scan_res {
-            Ok(val) if unchanged => return Probe::Ready(val),
-            _ if can_retry && !unchanged => snapshot_retry_sleep(attempt),
-            _ => return Probe::Unreadable,
-        }
+        drop(temp_dir);
+        return match scan_res {
+            Ok(val) => Probe::Ready(val),
+            Err(_) => Probe::Unreadable,
+        };
     }
     Probe::Unreadable
 }
@@ -316,18 +333,13 @@ pub(super) fn resolve_client_dir(
     }
 }
 
-pub(super) fn discover_client_db_candidates(
-    client_dir: &Path,
-    client_dir_name: &'static str,
+pub(super) fn discover_conv_dir_db_candidates(
+    conv_dir: &Path,
+    source_prefix: &str,
     out: &mut Vec<CandidateDb>,
     unreadable_databases: &mut u64,
 ) {
-    let Some(conv_dir) = resolve_client_dir(client_dir, CONVERSATIONS_DIR, unreadable_databases)
-    else {
-        return;
-    };
-
-    let rd = match fs::read_dir(&conv_dir) {
+    let rd = match fs::read_dir(conv_dir) {
         Ok(rd) => rd,
         Err(_) => {
             *unreadable_databases = unreadable_databases.saturating_add(1);
@@ -363,10 +375,28 @@ pub(super) fn discover_client_db_candidates(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (display_name, path) in entries {
         out.push(CandidateDb {
-            source_key: format!("{client_dir_name}/{CONVERSATIONS_DIR}/{display_name}"),
+            source_key: format!("{source_prefix}/{display_name}"),
             path,
         });
     }
+}
+
+pub(super) fn discover_client_db_candidates(
+    client_dir: &Path,
+    client_dir_name: &'static str,
+    seen_conv_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<CandidateDb>,
+    unreadable_databases: &mut u64,
+) {
+    let Some(conv_dir) = resolve_client_dir(client_dir, CONVERSATIONS_DIR, unreadable_databases)
+    else {
+        return;
+    };
+    if let Ok(canon) = fs::canonicalize(&conv_dir) {
+        seen_conv_dirs.insert(canon);
+    }
+    let prefix = format!("{client_dir_name}/{CONVERSATIONS_DIR}");
+    discover_conv_dir_db_candidates(&conv_dir, &prefix, out, unreadable_databases);
 }
 
 pub(super) fn archive_key_matches_source(source_key: &str, source: StatsSource) -> bool {
@@ -643,13 +673,149 @@ pub(super) fn build_step_select_exprs(step_columns: &HashSet<String>) -> Option<
     Some(format!("{meta_expr}, {status_expr}"))
 }
 
-pub(super) fn decode_step_row(row: &rusqlite::Row<'_>) -> Result<StepGenInfo, rusqlite::Error> {
-    let timestamp = match row.get_ref(0)? {
-        ValueRef::Blob(bytes) => step_timestamp(bytes),
-        _ => None,
+pub(super) fn decode_step_row(row: &rusqlite::Row<'_>) -> Result<StepRowMeta, rusqlite::Error> {
+    let (timestamp, turn_uuid, request_id) = match row.get_ref(0)? {
+        ValueRef::Blob(bytes) => decode_step_meta_fields(bytes),
+        _ => (None, None, None),
     };
     let status = row.get_ref(1)?.as_i64().ok();
-    Ok(StepGenInfo { timestamp, status })
+    Ok(StepRowMeta {
+        info: StepGenInfo { timestamp, status },
+        turn_uuid,
+        request_id,
+    })
+}
+
+struct PendingGenEntry {
+    generation_idx: i64,
+    archived_ts: Option<i64>,
+    payload: ExtractedGenPayload,
+}
+
+type PendingGenSlot = Option<Box<PendingGenEntry>>;
+
+fn pair_turn_group(
+    gen_slots: &[usize],
+    rows: &[PendingGenSlot],
+    step_indices: &[usize],
+    steps: &[StepRowMeta],
+    assigned: &mut [StepGenInfo],
+) {
+    let mut gen_matched = vec![false; gen_slots.len()];
+    let mut rem_iter = step_indices.iter().copied();
+
+    // Pass 1: align remaining non-error generations with remaining steps in `idx` order,
+    // preventing zero-token error attempts (which lack a `step_type = 15` row) from shifting the turn.
+    for (local_g, &g_pos) in gen_slots.iter().enumerate() {
+        let Some(ref entry) = rows[g_pos] else {
+            continue;
+        };
+        if entry.payload.is_non_generated_error() {
+            continue;
+        }
+        if let Some(s_pos) = rem_iter.next() {
+            assigned[g_pos] = steps[s_pos].info;
+            gen_matched[local_g] = true;
+        }
+    }
+
+    // Pass 2: if steps still remain in this turn, pair any remaining unmatched rows in order.
+    for (local_g, &g_pos) in gen_slots.iter().enumerate() {
+        if gen_matched[local_g] {
+            continue;
+        }
+        let Some(s_pos) = rem_iter.next() else {
+            break;
+        };
+        assigned[g_pos] = steps[s_pos].info;
+    }
+}
+
+fn index_unique_rids<'a>(
+    items: impl Iterator<Item = (usize, Option<&'a [u8]>)>,
+) -> HashMap<&'a [u8], Option<usize>> {
+    let mut map: HashMap<&'a [u8], Option<usize>> = HashMap::new();
+    for (idx, rid) in items {
+        if let Some(key) = rid {
+            map.entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(idx));
+        }
+    }
+    map
+}
+
+fn assign_step_info_to_gens(rows: &[PendingGenSlot], steps: &[StepRowMeta]) -> Vec<StepGenInfo> {
+    let mut assigned = vec![StepGenInfo::default(); rows.len()];
+    if steps.is_empty() || rows.is_empty() {
+        return assigned;
+    }
+    let (mut gen_matched, mut step_matched) = (vec![false; rows.len()], vec![false; steps.len()]);
+
+    // Global Pass 1: exact unique `request_id` (`usage.f7` == `steps.metadata.f35`) alignment
+    // when both sides are unique and `turn_uuid` does not conflict (either side missing is allowed).
+    let unique_gens = index_unique_rids(rows.iter().enumerate().map(|(i, s)| {
+        (
+            i,
+            s.as_deref().and_then(|e| e.payload.request_id.as_deref()),
+        )
+    }));
+    let unique_steps = index_unique_rids(
+        steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.request_id.as_deref())),
+    );
+    for (rid, g_opt) in unique_gens {
+        let (Some(g_idx), Some(Some(s_idx))) = (g_opt, unique_steps.get(rid).copied()) else {
+            continue;
+        };
+        let gen_tu = rows[g_idx]
+            .as_deref()
+            .and_then(|e| e.payload.turn_uuid.as_deref());
+        if matches!((gen_tu, steps[s_idx].turn_uuid.as_deref()), (Some(g), Some(s)) if g != s) {
+            continue;
+        }
+        assigned[g_idx] = steps[s_idx].info;
+        (gen_matched[g_idx], step_matched[s_idx]) = (true, true);
+    }
+
+    if !steps.iter().any(|s| s.turn_uuid.is_some()) {
+        let rem_steps = (0..steps.len()).filter(|&i| !step_matched[i]);
+        let rem_gens = (0..rows.len()).filter(|&i| !gen_matched[i]);
+        for (g_idx, s_idx) in rem_gens.zip(rem_steps) {
+            assigned[g_idx] = steps[s_idx].info;
+        }
+        return assigned;
+    }
+
+    let (mut steps_by_turn, mut untagged_steps): (HashMap<&str, Vec<usize>>, Vec<usize>) =
+        Default::default();
+    for (s_idx, step) in steps.iter().enumerate().filter(|(i, _)| !step_matched[*i]) {
+        match step.turn_uuid.as_deref() {
+            Some(tu) => steps_by_turn.entry(tu).or_default().push(s_idx),
+            None => untagged_steps.push(s_idx),
+        }
+    }
+    let (mut gens_by_turn, mut untagged_gens): (HashMap<&str, Vec<usize>>, Vec<usize>) =
+        Default::default();
+    for (g_idx, slot) in rows.iter().enumerate().filter(|(i, _)| !gen_matched[*i]) {
+        if let Some(ref entry) = slot {
+            match entry.payload.turn_uuid.as_deref() {
+                Some(tu) => gens_by_turn.entry(tu).or_default().push(g_idx),
+                None => untagged_gens.push(g_idx),
+            }
+        }
+    }
+    for (tu, gen_slots) in gens_by_turn {
+        if let Some(step_indices) = steps_by_turn.get(tu) {
+            pair_turn_group(&gen_slots, rows, step_indices, steps, &mut assigned);
+        }
+    }
+    if !untagged_gens.is_empty() && !untagged_steps.is_empty() {
+        pair_turn_group(&untagged_gens, rows, &untagged_steps, steps, &mut assigned);
+    }
+    assigned
 }
 
 pub(super) fn scan_live_database(
@@ -685,16 +851,16 @@ pub(super) fn scan_live_database(
         None
     };
 
-    let mut step_stmt = match step_select_opt {
-        Some(exprs) => Some(tx.prepare(&format!(
+    let mut steps: Vec<StepRowMeta> = Vec::new();
+    if let Some(exprs) = step_select_opt {
+        let mut step_stmt = tx.prepare(&format!(
             "SELECT {exprs} FROM steps WHERE step_type = ?1 AND typeof(idx) = 'integer' ORDER BY idx"
-        ))?),
-        None => None,
-    };
-    let mut step_rows = match step_stmt.as_mut() {
-        Some(st) => Some(st.query([GENERATION_STEP_TYPE])?),
-        None => None,
-    };
+        ))?;
+        let mut step_rows = step_stmt.query([GENERATION_STEP_TYPE])?;
+        while let Some(sr) = step_rows.next()? {
+            steps.push(decode_step_row(sr)?);
+        }
+    }
 
     let mut gen_stmt = tx.prepare(
         "SELECT idx,
@@ -714,18 +880,13 @@ pub(super) fn scan_live_database(
     let mut skipped_large_records = 0_u64;
     let mut matched_archive_ids = HashSet::new();
     let mut seen_valid_arch_ids = HashSet::new();
+    let mut pending_rows: Vec<PendingGenSlot> = Vec::new();
 
     while let Some(row) = gen_rows.next()? {
-        let step_info = match step_rows.as_mut() {
-            Some(rows) => match rows.next()? {
-                Some(sr) => decode_step_row(sr)?,
-                None => StepGenInfo::default(),
-            },
-            None => StepGenInfo::default(),
-        };
         let generation_idx: i64 = row.get(0)?;
         let Some(blob_size): Option<i64> = row.get(2)? else {
-            // Preserve ordinal alignment with `steps`, skip NULL payload.
+            // Preserve ordinal alignment for legacy DBs without `turn_uuid`, skip NULL payload.
+            pending_rows.push(None);
             continue;
         };
         let blob_ref = match row.get_ref(1)? {
@@ -733,21 +894,19 @@ pub(super) fn scan_live_database(
             _ => None,
         };
 
-        let rec_opt = match src_archive.get(&generation_idx) {
+        match src_archive.get(&generation_idx) {
             Some(ArchiveEntry::Valid(arch_ev)) => {
                 if !seen_valid_arch_ids.insert(generation_idx) {
+                    pending_rows.push(None);
                     continue;
                 }
                 matched_archive_ids.insert(generation_idx);
                 generations_scanned = generations_scanned.saturating_add(1);
-                local_agg.observe_timestamp(arch_ev.timestamp_seconds);
-                decode_live_record(
-                    source_key,
+                pending_rows.push(Some(Box::new(PendingGenEntry {
                     generation_idx,
-                    blob_ref,
-                    step_info,
-                    Some(arch_ev),
-                )
+                    archived_ts: Some(arch_ev.timestamp_seconds),
+                    payload: extract_gen_payload(blob_ref, Some(arch_ev)),
+                })));
             }
             other => {
                 if other.is_some() {
@@ -756,25 +915,43 @@ pub(super) fn scan_live_database(
                 generations_scanned = generations_scanned.saturating_add(1);
                 if blob_size > MAX_GENERATION_BLOB_BYTES {
                     skipped_large_records = skipped_large_records.saturating_add(1);
+                    pending_rows.push(None);
                     continue;
                 }
                 let Some(blob) = blob_ref else {
+                    pending_rows.push(None);
                     continue;
                 };
-                let Some(rec) =
-                    decode_live_record(source_key, generation_idx, Some(blob), step_info, None)
-                else {
-                    continue;
-                };
-                local_agg.observe_timestamp(rec.timestamp_seconds);
-                Some(rec)
+                pending_rows.push(Some(Box::new(PendingGenEntry {
+                    generation_idx,
+                    archived_ts: None,
+                    payload: extract_gen_payload(Some(blob), None),
+                })));
             }
-        };
+        }
+    }
 
-        if let Some(rec) = rec_opt {
-            if local_date_in_range(rec.timestamp_seconds, range_spec, tz) {
-                local_agg.record_in_range_record(rec);
-            }
+    let step_infos = assign_step_info_to_gens(&pending_rows, &steps);
+    for (slot, step_info) in pending_rows.into_iter().zip(step_infos) {
+        let Some(entry) = slot else {
+            continue;
+        };
+        let PendingGenEntry {
+            generation_idx,
+            archived_ts,
+            payload,
+        } = *entry;
+        if let Some(ts) = archived_ts {
+            local_agg.observe_timestamp(ts);
+        }
+        let Some(rec) = payload.finalize(source_key, generation_idx, step_info) else {
+            continue;
+        };
+        if archived_ts.is_none() {
+            local_agg.observe_timestamp(rec.timestamp_seconds);
+        }
+        if local_date_in_range(rec.timestamp_seconds, range_spec, tz) {
+            local_agg.record_in_range_record(rec);
         }
     }
 

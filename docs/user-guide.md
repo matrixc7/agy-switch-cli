@@ -53,7 +53,7 @@
 
 ```bash
 # 第 1 步：在终端直接下载对应架构的压缩包与 SHA-256 校验文件（需要代理时可先 export https_proxy=... 或给 curl 加 -x）
-VER=v1.4.3
+VER=v1.4.4
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -209,7 +209,7 @@ agy-switch-cli status --json   # 输出结构化 JSON 巡检报告
 
 标准输出示例：
 ```text
-agy-switch-cli status (v1.4.3)
+agy-switch-cli status (v1.4.4)
   Backend:           dual
   Slot:              cli (/home/alice/.gemini/antigravity-cli/antigravity-oauth-token)
   Store status:      OK
@@ -587,16 +587,18 @@ agy-switch-cli tui
       ```
       其中灰度池 `Argon` 仅在活跃账号存在该池数据时出现；满额未消耗桶的重置时间展示为 `(—)`；若发生外部漂移且当前槽位不匹配任何已存账号，顶部显示 `— (no active account)` 且不将任何行标为 `*`。
     - 主表采用带框单行表格，列结构为 `# | Sel | [ID] | Email | Last Used (dur) | State`；宽度小于 `152` 列时自动隐藏冗长的 36 位 `ID` 列；当账号数量超出窗口高度时保持顶栏、表头与底栏固定并跟随光标滚动（标题栏显示 `[Showing X-Y of N]`），表格首/末行内嵌定高 `... (<K> more above)` 与 `... (<K> more below)` 提示行。
-  - **紧凑布局（达到 `60×12` 且未达 `80×20`，含窄分屏与宽矮分屏）**：
-    - 顶行将 `Session`、`Runtime` 与当前位置合并为单行摘要（优先保留 `[backend] <status>` 与尾部运行态和 `当前/总数` 计数），其下每个有效配额池占 1 行（无配额时占 1 行原因说明，更新时间显示于空闲状态栏右侧）。
-    - 主表采用无框列表，前两列按 `Sel  #` 左置排布（`Sel  #  Email  [Last]  State`），用位置计数替代上下省略提示行，在 `60×12` 且三组配额齐全时仍可保留 5 行可见账号；宽度紧张时先收起备注与停留时长，优先保住邮箱与状态列，极端窄时自动省略 `Last` 列，宽矮分屏（如 `120×16`）下自动保留备注与停留时长。
+  - **带框紧凑布局（达到 `60×16` 且未达 `80×20`）**：
+    - 顶行将 `Session`、`Runtime` 与当前位置合并为单行摘要，其下每个有效配额池占 1 行（无配额时占 1 行原因说明，更新时间显示于空闲状态栏右侧）。
+    - 主表采用 4 列带框表格（`# | Sel | Email | State`），自动隐藏 `Last Used (dur)` 列以在 60 列窄屏下为邮箱留足显示宽度，并沿用 `... (<K> more above/below)` 滚动提示；详情视图沿用带框详情卡片（`┌─┐` / `└─┘`）。
+  - **无框紧凑布局（达到 `48×12` 且未达 `60×16`，含 `48–59` 列极窄分屏与 `12–15` 行矮分屏）**：
+    - 主表采用无框列表（`Sel  #  Email  State`），收起 `Last` 列并收紧配额行间距（如 `Gemini     5h 100%(4h59m) Wk  80%(6d23h)`），用顶栏位置计数替代上下省略行，在 `48×12` 且三组配额齐全时仍可保留 5 行可见账号。
     - 详情视图采用无框可滚动排版，长邮箱、验证提示与快照后使用提示按内宽软换行，配额行按宽度依次缩短或省略进度条以保证窗口名、百分比与重置倒计时可读。
-  - **过小提示态（列数 `< 60` 或行数 `< 12`，含零尺寸或未知尺寸）**：
-    - 零宽或零高时输出空帧；其余过小尺寸输出单行截断提示 `Too small <W>x<H> · need 60x12 · q quit`，绝不以示意尺寸（如 `120×24`）回退放行操作。
+  - **过小提示态（列数 `< 48` 或行数 `< 12`，含零尺寸或未知尺寸）**：
+    - 零宽或零高时输出空帧；其余过小尺寸输出单行截断提示 `Too small <W>x<H> · need 48x12 · q quit`，绝不以示意尺寸（如 `120×24`）回退放行操作。
     - 过小态下仅接受 `q`、`Ctrl+C`、`Ctrl+D` 与系统退出信号，**丢弃所有业务按键**（放大恢复后也不重放隐藏期间按键），同时自动取消未提交的输入与确认，仅保留光标、勾选与详情滚动位置。
   - **明文导出独立门槛与独立多行确认保护**：
     - 明文导出确认独立要求终端达到 **`80×24`**；低于该尺寸时普通浏览与切号照常可用，按 `o` / `O` 会立即拒绝进入路径输入并在底栏提示需 `>= 80×24`。
-    - 删除、批量/全部禁用与明文导出使用独立于普通状态行的多行确认区（优先借用底栏或临时缩减列表行，防止确认按键被裁切），仅当目标、范围、清槽后果与 `[y/N]` 完整渲染并成功写出后才接受 `y` / `Y`；确认存续期间发生任意窗口缩放，或后台账号目标、数量、清槽后果变化时，旧确认自动失效，不会静默沿用或复活。
+    - 删除、批量/全部禁用与明文导出使用独立于普通状态行的多行确认区（优先借用底栏或临时缩减列表行，防止确认按键被裁切），仅当目标、范围、清槽后果与 `[y/N]` 完整渲染并成功写出后才接受 `y` / `Y`；确认存续期间发生任意窗口缩放，或后台账号目标、数量、清槽后果变化时，旧确认自动失效，不会静默沿用或复活；上述保护在无框紧凑、带框紧凑与标准档一致生效。
 - **继承全局 `--slot` 与 `--backend` 并在顶栏明确标识（无看板内切换热键）**：
   - `tui` 严格继承全局生效槽位与后端（`cli` 槽位显示 `Session [file]` / `Session [dual]` / `Session [keyring]`，`app` 槽位显示 `Session [app]`），不在看板内部设置易误触的切换热键，保证全局行为一致。
   - 按 `Enter` 或 `s` 纯本地离线切号时（切出前自动回采原槽位最新令牌并记录切出/切入时间），即使当前已有 `agy` 或 App 后端进程正在运行也会立即完成切换，并在底栏给出对应生效提示。
@@ -654,9 +656,9 @@ agy-switch-cli tui
 - **纯离线、源目录零写入与有界流式扫描**：
   - 通过混合只读策略读取本地数据库（叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`），不对官方会话目录创建或修改 `-wal` / `-shm` / `-journal` 伴生文件，也不发起联网请求：
     - 无 `-wal` / `-journal` / `-shm` 伴生文件的已关闭数据库直接以零拷贝只读不可变 URI（`file://...?mode=ro&immutable=1`）打开。
-    - 存在伴生文件的活跃数据库将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中读取，并在复制前后核对源文件的 `(dev, ino, size, mtime)` 指纹；若复制期间源库发生变化则短暂退避重试（最多 4 次），仍变化则计入 `unreadable_databases` 降级，退出时自动清理临时目录。
-  - 扫描官方实时会话库时采用 `steps` / `gen_metadata` 按序号对齐的锁步流式游标与容量上限 `500` 的有界最小堆（`O(500)` 候选内存）；读取桌面端 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行，超限时明确降级计入 `unreadable_databases`）。
-  - 打开主库与伴生文件时安全跳过符号链接与非普通文件，过滤超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`。
+    - 存在伴生文件的活跃数据库将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中，复制完成后立即核对源文件的 `(dev, ino, size, mtime)` 指纹以确认副本未撕裂，随后在私有副本上独立执行 SQLite 扫描（不依赖源库在扫描期间保持静止）；若复制期间源库发生变化则短暂退避重试（最多 4 次），仍变化则计入 `unreadable_databases` 降级，退出时自动清理临时目录。
+  - 扫描官方实时会话库时按回合 UUID（`gen_metadata` 字段 `4` 与 `steps.metadata` 字段 `12`）及请求 ID 分组配对（兼容缺失回合 UUID 的历史/合成库顺序回退），避免报错生成导致后续记录时间戳错位或尾部最新记录丢失，并配合容量上限 `500` 的有界最小堆（`O(500)` 候选内存）完成聚合与明细筛选；读取桌面端 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行，超限时明确降级计入 `unreadable_databases`）。
+  - 打开主库与伴生文件时安全跳过符号链接与非普通文件，过滤超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`；人类可读输出在 `unreadable_databases > 0` 时会在头部追加一行脱敏提示 `Note   : <N> database(s) skipped (unreadable or busy during scan).`（不回显路径，不改变 `--json` 输出结构）。
 - **不做联网 API 费用折算**：
   - Antigravity 订阅按周额度与 5 小时窗口计费，不同订阅套餐并无统一按量单价，因此工具直接展示真实的输入、缓存与输出 Token 数量，不做虚构的美元费用估算。
 - **不主动重启桌面端窗口**：
@@ -667,12 +669,19 @@ agy-switch-cli tui
 
 - **数据源选择：`--source <all|cli|app>`（默认值为 `all`）**
   - `all`（默认）：
-    - 合并扫描当前 `HOME` 内支持的两个官方数据源（`~/.gemini/antigravity-cli/conversations/*.db` 与 `~/.gemini/antigravity/conversations/*.db` 及其 `token_usage_archive.db`），自动按同一会话文件与生成序号去重。
+    - 合并扫描当前 `HOME` 内支持的两个官方数据源（`~/.gemini/antigravity-cli/conversations/*.db` 与 `~/.gemini/antigravity/conversations/*.db` 及其 `token_usage_archive.db`）及已指定的额外会话目录，自动按同一会话文件与生成序号去重。
     - 在无桌面的远程 Linux 服务器或容器上，由于不存在 `~/.gemini/antigravity`，默认 `all` 会自动等效读取 `cli`；在同时装有 CLI 与桌面端 App 的机器上，默认直接展示完整结果，无需额外传参。
-  - `cli`：仅只读扫描当前 `HOME` 下官方 `agy` CLI 的会话目录 `~/.gemini/antigravity-cli/conversations/*.db`。
+  - `cli`：默认只读扫描当前 `HOME` 下官方 `agy` CLI 的会话目录 `~/.gemini/antigravity-cli/conversations/*.db`，并合并通过 `--extra-dir` 或 `config.json` 指定的额外会话目录（指定额外目录时人类输出顶部 `Source` 标签仅显示源名以保持路径脱敏）。
   - `app`：
     - 仅只读扫描当前 `HOME` 下桌面端 Antigravity App 的会话目录 `~/.gemini/antigravity/conversations/*.db` 及 `token_usage_archive.db`。
     - 若原实时 `.db` 仍存在于磁盘，程序会从实时库补充提取步骤状态、流式响应延迟与吐字速度；若原实时 `.db` 已被清理而仅存于 `token_usage_archive.db`，`stats list` 会将该行状态标为 `arch`（`--json` 中为 `"archived"`）。
+  - **额外会话目录支持：`--extra-dir <PATH>`（可重复）与 `config.json` `stats.extra_dirs`**
+    - 当第三方宿主工具或容器脚本以 `agy --app-data-dir <dir>` 为会话隔离数据目录时，可通过 `--extra-dir <PATH>`（或在 `<data_dir>/config.json` 的 `stats.extra_dirs` 数组中持久化配置）将额外目录纳入只读统计。
+    - 命令行 `--extra-dir` 与配置文件 `stats.extra_dirs` 会合并去重；仅接受绝对路径与 `~/` 前缀展开路径，拒绝相对路径与包含 `.` 或 `..` 的路径段（报错不回显原始路径）。
+    - 每个额外目录固定支持两种形态（向下最多探测 1 层，不递归任意深度；允许合法的基础目录符号链接，但不跟随越出目录的一级子目录符号链接）：
+      - 直接包含 `conversations/*.db`（单个 `--app-data-dir`）；
+      - 一级子目录包含 `<child>/conversations/*.db`（多会话父目录，例如第三方 IDE 的每会话隔离根目录）。
+    - 额外目录归属 `all` 与 `cli` 源（`--source app` 仅扫描官方桌面端默认目录）；若额外目录规范化后与官方默认会话目录相同则自动跳过、保持单次计入；`stats --watch` 的元数据指纹同步覆盖额外目录；`--json` 与人类输出均不回显真实本地目录路径。
 - **四组互斥的时间/条数窗口参数**
   - **按最近调用条数截取：`--recent <N>`（`1 <= N <= 500`，仅限完整长选项，无 `-n` 短参数）**
     - 在 `stats list` 中：不传任何窗口参数时，默认即为 `--recent 10`（展示最近 10 次模型调用）。
@@ -693,7 +702,7 @@ agy-switch-cli tui
     - `Tab`：在 `summary` 与 `list` 两个实时视图之间即时切换（未显式传窗口参数时，`summary` 沿用默认 `today`，`list` 沿用默认 `recent 10`；已显式传 `--range` / `--date` / `--from` / `--recent` 时两视图共享同一过滤条件）。
     - `r`：立即手动触发一次全量刷新。
     - `q`、`Esc`、`Ctrl+C` 或 `Ctrl+D`：干净退出并完整恢复原终端屏幕、光标与回显模式（同样响应 `SIGTERM` / `SIGHUP` / `SIGQUIT` 信号清理）。
-  - **使用边界**：`--watch` 要求交互式终端（TTY）且不能与 `--json` 同时使用，违反时返回退出码 `2`；最小受支持尺寸为 **`80×16`**（低于该尺寸时显示单行 `Too small <W>x<H> · need 80x16 · q quit` 提示并屏蔽 `Tab` 与 `r`，非 `--watch` 输出不受该高度门槛约束）。
+  - **使用边界**：`--watch` 要求交互式终端（TTY）且不能与 `--json` 同时使用，违反时返回退出码 `2`；最小受支持尺寸为 **`60×16`**（低于该尺寸时显示单行 `Too small <W>x<H> · need 60x16 · q quit` 提示并屏蔽 `Tab` 与 `r`；`60–79` 列启用删列缩减版并缩短底栏文案，`>= 80` 列沿用完整列版；非 `--watch` 输出不设最小尺寸门槛，检测到 TTY 宽 `< 80` 列时同样复用删列缩减版，非 TTY 管道或宽度未知沿用完整列版）。
 
 #### 常用命令示例
 
@@ -716,7 +725,10 @@ agy-switch-cli stats summary --range all
 agy-switch-cli stats summary --range 7d
 agy-switch-cli stats summary --from 2026-10-01 --to 2026-10-31
 
-# 5. 输出标准 JSON 结构（零本地路径与邮箱泄露，供脚本记录或二次分析）：
+# 5. 纳入通过 `--app-data-dir` 隔离存放的额外会话目录（可重复传参，或在 config.json 中持久化）：
+agy-switch-cli stats summary --extra-dir ~/.config/host-sessions --range 7d
+
+# 6. 输出标准 JSON 结构（零本地路径与邮箱泄露，供脚本记录或二次分析）：
 agy-switch-cli stats summary --range 7d --json
 agy-switch-cli stats list --recent 10 --json
 ```
@@ -741,7 +753,7 @@ Models (sorted by total tokens)
   Gemini 4 Neon (Orchestrator)      86   20,976,818   18,586,982   88.6%      127,834   21,104,652
 ```
 
-窄窗口（列宽 `< 90`，或宽屏下千分位数字总长超出终端列数时）会自动收起长路径、将 `Summary` 切换为单列垂直对齐并将 `Models` 数字紧凑化为 `K / M / B` 单位。各指标口径如下：
+窄窗口（列宽 `80..89`，或宽屏下千分位数字总长超出终端列数时）会自动收起长路径、将 `Summary` 切换为单列垂直对齐并将 `Models` 数字紧凑化为 `K / M / B` 单位；当检测到终端列宽 `< 80`（含 `stats --watch` `60–79` 列）时，`Models` 表进一步精简为 5 列（`Model / Reqs / Input / Hit% / Total`，省略 `Cached` 与 `Output`）以完整保留核心指标。各指标口径如下：
 - **`Summary` 总览区**：
   - `Input (uncached)`：未命中上下文缓存的新增输入 Token（系统提示词与本轮输入之和）。
   - `Input (cached)`：直接命中服务端上下文缓存的输入 Token（`cached_tokens`）。
@@ -771,8 +783,8 @@ Requests (newest first, showing 5)
 ```
 
 - **十列字段含义与终端宽度说明**：
-  - `Time`：请求发起的本机本地时间。宽屏（`>= 95` 列或非 TTY 管道）显示 `MM-DD HH:MM:SS`（跨年份时自动扩展为 `YYYY-MM-DD HH:MM:SS`）；`80..94` 列收紧为 `MM-DD HH:MM` 并动态压缩 `Model` 列宽（`--watch` 实时看板独立要求 `>= 80×16`，低于时显示单行过小提示并屏蔽非退出按键）。
-  - `Model`：实时会话优先采用包含思考强度后缀的展示标签（protobuf field `21`，如 `Gemini 4 Carbon (High)`，与归档库 `token_usage_archive.db` 中的展示口径一致），在部分调用缺失 field `21` 时回退至原始模型 ID（protobuf field `19`，如 `gemini-pro-orchestrator-neon`）；所有名称均采用**反秘密、路径、邮箱、URL、控制字符与非 ASCII 特征过滤**（不再使用硬编码模型名词典白名单，避免误杀上游新模型；命中敏感/异常特征或超长者统一回退为 `"Unknown"`）。
+  - `Time`：请求发起的本机本地时间。宽屏（`>= 95` 列或非 TTY 管道）显示 `MM-DD HH:MM:SS`（跨年份时自动扩展为 `YYYY-MM-DD HH:MM:SS`）；`80..94` 列收紧为 `MM-DD HH:MM` 并保留完整 10 列；检测到 TTY 宽 `< 80` 列（含 `stats --watch` `60–79` 列）时精简为 7 列（`Time / Model / In / Hit% / Out / Dur / St`，隐藏 `Cache` / `TTFT` / `TPS`），`--watch` 实时看板独立要求 `>= 60×16`。
+  - `Model`：实时会话优先采用包含思考强度后缀的展示标签（protobuf field `21`，如 `Gemini 4 Carbon (High)`，与归档库 `token_usage_archive.db` 中的展示口径一致），在部分调用缺失 field `21` 时回退至原始模型 ID（protobuf field `19`，如 `gemini-pro-orchestrator-neon`）；所有名称均采用**反秘密、路径、邮箱、URL 与控制字符安全过滤**（允许可打印 ASCII、中圆点 `·` 以及合法的单斜杠 `provider/model` 标识，仍拦截文件扩展名样式路径、`..`、多段斜杠、`@`、URI 及凭据前缀；命中异常特征或超长者统一回退为 `"Unknown"`）。
   - `In` / `Cache` / `Out`：当次请求的**总输入 Token**（未缓存新增输入与缓存命中输入之和，与 `stats summary` 的 `Input` 口径一致）、其中命中上下文缓存的输入 Token 与总输出 Token（自适应紧凑单位；若存在有效归档记录则优先采用归档中的用量值）。
   - `Hit%`：当次请求的缓存命中率百分比（`= Cache / In`，固定保留一位小数，如 `99.5%`、`91.9%`、`0.0%`）；只要存在未缓存输入（即 `Cache < In` 且 `Cache > 0`），上限封顶为 **`99.9%`**（防止 `99.96%` 四舍五入误显示为 `100.0%`），仅当全部输入均命中缓存（`In == Cache` 且 `Cache > 0`）时才显示 `100.0%`（总输入 `In == 0` 时显示 `—`）。
   - `TTFT` / `Dur`：首字到达耗时与请求总耗时（`Dur = ttft + streaming_duration`，流式时长缺省时取 `ttft`）。
@@ -836,6 +848,7 @@ Requests (newest first, showing 5)
 - **固定网络代理**：在 Linux 环境下，图形界面的“系统代理”设置并不会自动注入命令行终端的环境变量中。如果你希望显式 `auth` 登录/重授权与裸令牌导入免重复传 `--proxy`，可以将代理地址写入 `config.json` 实现跨终端持久生效（若终端环境变量中的代理格式异常而被忽略，人类输出模式会在联网时打印仅含变量名的脱敏提示）。
 - **固定凭据后端模式**：希望跨所有终端统一固定使用 `keyring`（纯钥匙串零本地文件）、`file`（纯本地文件）或 `dual`（强制双写），而非每次手动传 `--backend`。
 - **固定凭据槽位（双槽位共存场景）**：在同一台 Linux 或 WSL2 上同时使用 `agy` CLI 与 Antigravity App 时，可将 `"slot"` 固定为 `"cli"` 或 `"app"`，避免每次执行命令都手动传入 `--slot`。
+- **持久化 `stats` 额外会话目录**：当其他宿主工具以 `agy --app-data-dir` 在默认 `~/.gemini` 之外存放会话库时，可在 `"stats": { "extra_dirs": [...] }` 中持久化登记，免去每次运行 `stats` 重复传 `--extra-dir`。
 - **自定义 OAuth 客户端（进阶场景）**：你手头拥有由其他 Google Cloud OAuth 客户端签发的 `refresh_token`，或者希望使用自建 OAuth 客户端进行登录（详见下方 `6.2` 节零基础完整拆解）。
 
 > **文件权限要求**：由于 `config.json` 中可能包含带密码的代理地址或 `client_secret` 密钥，创建时请将文件权限设为仅当前用户可读写的 `0600`（若权限过宽如 `0644`，`status` 与联网命令会输出安全提示，执行 `chmod 600 ~/.local/share/agy-switch-cli/config.json` 即可收紧权限）：
@@ -855,6 +868,11 @@ Requests (newest first, showing 5)
   "network": {
     "proxy_url": "socks5h://127.0.0.1:1080",
     "no_proxy": "internal.corp,10.0.0.0/8"
+  },
+  "stats": {
+    "extra_dirs": [
+      "~/.config/host-sessions"
+    ]
   }
 }
 ```
@@ -863,6 +881,7 @@ Requests (newest first, showing 5)
 - **`slot`**（可选）：固定指定凭据槽位（仅支持 `"auto"`、`"cli"`、`"app"` 三种值，省略时默认为 `"auto"`）。生效优先级为：`命令行 --slot > AGY_SWITCH_CLI_SLOT 环境变量 > config.json > 默认 auto`。
 - **`network.proxy_url`**：支持 `http://`、`https://`、`socks5://`、`socks5h://`（或 `socks://`，由代理端解析远端域名，可避免本地 DNS 污染）、省略协议头的 `127.0.0.1:1080`，以及 `"direct"`（强制直连，忽略系统代理环境变量）。代理生效优先级为：`命令行 --proxy > AGY_SWITCH_CLI_PROXY > config.json > 系统环境变量（HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）`。
 - **`network.no_proxy`**：可选，逗号分隔的不走代理域名或网段列表。注意本机环回地址（`127.0.0.1`、`localhost`、`[::1]`，如 `--ssh` 登录回调监听端口）始终自动直连，不会被代理拦截。
+- **`stats.extra_dirs`**（可选）：字符串数组，配置 `stats summary` / `stats list`（含 `--watch`）额外扫描的本地会话目录。每个条目仅接受绝对路径或 `~/` 前缀路径（拒绝相对路径与 `.`/`..` 段），支持直接包含 `conversations/*.db` 与一级子目录 `<child>/conversations/*.db` 两种形态，与命令行 `--extra-dir` 合并去重并归属 `all` / `cli` 源（`--source app` 不混入）。
 
 ### 6.2 场景二：零基础读懂并注册自定义 OAuth 客户端（完整字段详解）
 

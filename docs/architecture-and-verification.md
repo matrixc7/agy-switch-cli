@@ -81,8 +81,8 @@ flowchart TD
 | `oauth/registry.rs` / `flow.rs` / `refresh.rs` | 内置与自定义 OAuth 客户端注册表、PKCE（`S256`）授权流、单用户 `exchange -> L3 0600 pending/<uuid>.json -> userinfo -> L3 upsert 并清理 pending` 闭环（未落盘返退出码 `7`；`--resume` 按 `(created_at, id)` 升序后写胜出） |
 | `quota/official_cli.rs` | 官方 CLI 委托查额适配器：仅对当前官方活跃槽位按需执行 `agy -p "/usage" --output-format json < /dev/null`（`Stdio::null()`、512 KiB 有界输出、`kill_on_drop` + 30 秒超时 `child.kill()`、未认证交互登录提示即时中止与显式 `--backend file` D-Bus 隔离），同步回采最新令牌并自动维护 `validation_blocked` 状态 |
 | `switching/executor.rs` / `runner.rs` | 纯本地离线切槽执行器（`L1` 锁内单路径有效槽位切出前回采、单阶段日志写入、事务性 `--clear-active-slot` 删号与 `L3` 切出/切入时间戳记账），以及纯本地离线 `run -- agy` 受管包装启动器（仅转发 `SIGTERM`、显式 `file` 后端自动隔离 D-Bus） |
-| `stats/{mod,watch}.rs` | 纯离线零写入的混合只读 SQLite 会话库扫描器（`--source all\|cli\|app`；无伴生文件直开 `immutable=1`，活跃库私有 `0700` 副本 + 源指纹 4 次重试，零 `unsafe`）、单轨有效归档优先去重、逐片段 Protobuf 帧校验、反秘密/路径/邮箱/URL 模型名过滤、自然日与 `--recent <N>` 有界最小堆（`O(500)`）聚合与明细渲染，以及复用 `crossterm` 按键读取的 `--watch [SECS]` 实时终端看板 |
-| `cli/*` / `tui/*` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及拆分为 `mod/state/input/actions/render/compact/detail/tests` 的 SSH 交互式终端看板：支持三档尺寸分流（`< 60×12` 过小提示并丢弃业务按键、`>= 60×12` 紧凑无框列表与详情、`>= 80×20` 标准带框表）、零/未知尺寸不回退示意值、独立多行确认区及缩放/目标漂移自动失效，以及独立 `>= 80×24` 明文导出确认门槛 |
+| `stats/{mod,aggregate,extra_dirs,render,sqlite,wire,watch}.rs` | 纯离线零写入的混合只读 SQLite 会话库扫描器（`--source all\|cli\|app` 及可选 `stats.extra_dirs` / `--extra-dir`；无伴生文件直开 `immutable=1`，活跃库私有 `0700` 副本复制后即时核对源指纹，零 `unsafe`）、按回合 UUID 与请求 ID 分组配对、单轨有效归档优先去重、逐片段 Protobuf 帧校验、支持 `provider/model` 与 `·` 的反秘密/路径模型名过滤、自然日与 `--recent <N>` 有界最小堆（`O(500)`）聚合与 `< 80` 列删列缩减渲染，以及独立 `>= 60×16` 的 `--watch [SECS]` 实时终端看板 |
+| `cli/*` / `tui/*` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及拆分为 `mod/state/input/actions/render/compact/prompt/table/detail/tests` 的 SSH 交互式终端看板：支持四档尺寸分流（`< 48×12` 过小提示并丢弃业务按键、`48×12`～`< 60×16` 无框紧凑、`60×16`～`< 80×20` 4 列带框紧凑与带框详情、`>= 80×20` 5 列标准带框）、零/未知尺寸不回退示意值、独立多行确认区及缩放/目标漂移自动失效，以及独立 `>= 80×24` 明文导出确认门槛 |
 
 ---
 
@@ -103,7 +103,7 @@ flowchart TD
 ```text
 ~/.local/share/agy-switch-cli/          (0700)
 ├── index.json                          (0600) 账号排列顺序、当前选中账号 ID 与单调版本号 revision
-├── config.json                         (0600, 可选) 固定网络代理、凭据后端与自定义 OAuth 客户端配置
+├── config.json                         (0600, 可选) 固定网络代理、凭据后端、槽位、stats 额外目录与自定义 OAuth 客户端配置
 ├── accounts/                           (0700)
 │   └── <account_id>.json               (0600) 单账号令牌、配额缓存、切入/切出时间戳与内联近 512 条已淘汰令牌摘要 FIFO
 ├── locks/                              (0700)
@@ -146,21 +146,21 @@ flowchart TD
 
 `agy-switch-cli stats summary` 与 `stats list`（受默认特性 `stats` 控制，静态内嵌 `rusqlite` `bundled` SQLite3 源码，零 `unsafe`）提供完全离线、源目录零写入副作用的本地 Token 聚合统计与最近调用明细查询：
 
-- **混合只读打开策略（方案 C）**：
-  - 拒绝相对 `HOME` 输入，所有数据库路径基于规范化后的 `HeadlessPaths.home_dir`（支持合法符号链接的 `HOME` 与 `~/.gemini` 基础目录）定位 `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/antigravity/conversations/*.db` 与 `token_usage_archive.db`；错误消息采用固定路径类别，JSON 不导出本机绝对路径。
+- **混合只读打开策略（方案 C）与额外会话目录边界**：
+  - 拒绝相对 `HOME` 输入，所有官方数据库路径基于规范化后的 `HeadlessPaths.home_dir`（支持合法符号链接的 `HOME` 与 `~/.gemini` 基础目录）定位 `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/antigravity/conversations/*.db` 与 `token_usage_archive.db`；额外会话目录来自 `config.json` `stats.extra_dirs` 与 CLI `--extra-dir` 的合并去重（仅接受绝对路径与 `~/` 展开，拒绝 `.`/`..` 与相对路径，支持直接 `conversations/*.db` 与一层 `<child>/conversations/*.db` 两种形态、不跟随子目录符号链接越界、归属 `all`/`cli` 源并与官方默认目录规范去重）；错误消息与 JSON 均不导出本机绝对路径。
   - 对**无伴生文件**（无 `-wal` / `-journal` / `-shm`）的已关闭数据库，直接以零拷贝只读不可变 URI（`file://...?mode=ro&immutable=1`）叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与 `PRAGMA temp_store = MEMORY` 打开。
-  - 对**存在伴生文件**的活跃数据库，将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中读取，并在复制前后核对源文件的 `(dev, ino, size, mtime)` 指纹；若读取窗口内源文件发生变化则短暂退避重试（最多 4 次），仍变化则降级计入 `unreadable_databases`，扫描结束由 RAII 守卫自动清理临时目录。
-  - 上述路径全程不对官方会话目录创建或修改任何伴生文件，也不依赖自定义 C VFS 或 `unsafe` 代码。
-- **锁步流式关联、单轨有界归档加载与有界最小堆（`O(500)`）**：
-  - 扫描官方实时会话库时，采用 `steps` / `gen_metadata` 按序号位置对齐的双游标锁步扫描与容量上限 `500` 的有界最小堆完成聚合与最近明细筛选；读取 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行），超出预算时明确降级计入 `unreadable_databases`，同时将目录迭代错误、损坏文件与权限/I/O 异常统一计入 `unreadable_databases`。
+  - 对**存在伴生文件**的活跃数据库，将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中，**复制完成后立即核对源库 `(dev, ino, size, mtime)` 指纹**以确认副本未撕裂，随后在私有副本上独立执行扫描（不依赖源库在扫描期间静止）；若复制窗口内源文件发生变化则短暂退避重试（最多 4 次），仍变化则降级计入 `unreadable_databases`（人类输出在头部附带一行脱敏跳过提示），扫描结束由 RAII 守卫自动清理临时目录。
+  - 上述路径全程不对官方或额外会话目录创建或修改任何伴生文件，也不依赖自定义 C VFS 或 `unsafe` 代码。
+- **回合 UUID 配对、单轨有界归档加载与有界最小堆（`O(500)`）**：
+  - 扫描官方及额外实时会话库时，流式读取 `gen_metadata` 并将大 BLOB 即时折叠为轻量中间记录，按回合 UUID（`gen_metadata` 字段 `4` 与 `steps.metadata` 字段 `12`）及请求 ID（`usage` 字段 `7` 与 `steps.metadata` 字段 `35`）分组配对（缺失回合 UUID 时兼容回退顺序对齐），消除无 `step_type = 15` 报错行造成的跨回合错位与尾部丢行，并配合容量上限 `500` 的有界最小堆完成聚合与最近明细筛选；读取 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行），超出预算或遇到目录迭代错误、损坏文件、权限/I/O 异常时统一计入 `unreadable_databases`。
   - 在 SQL 层通过 `typeof(...)` 与 `octet_length(...)` 严格校验列类型与字节上限（过滤 `> 64 MiB` 的异常 `gen_metadata.data` 并区分显式 `NULL` 与超限/非 BLOB 的 `step_payload`）。
 - **逐片段 Protobuf 帧校验、有效归档优先去重、统一性能采样与十列响应式明细**：
   - 零外部生成代码的内联 Protobuf 解码器施加 29 位字段号上限（`1..=536,870,911`），区分“字段缺失”与“帧/编码损坏”，在重复子消息拼接前对每个独立片段先行完成帧完整性校验，并对标量字段遵循标准 `Last-One-Wins` 语义。
   - `--source` 默认设为 `all`（无桌面服务器自动等效扫描 `cli`，桌面环境合并汇总 `cli + app`；亦支持显式指定 `cli` 或 `app`）。扫描 `all` 或 `app` 时，按 `(source_key, generation_idx)` 执行有效归档优先去重（若归档行无效则自动回退采用同键有效实时记录，且归档总额仅由三项 Token 明细重算而不依赖可空的冗余 `total_tokens` 列），并按 `antigravity/*` 与 `antigravity-cli/*` 前缀严格隔离归档记录。
   - **统一性能采样与响应式渲染（`stats summary` 与 `stats list` 共用谓词）**：
     - 两者共用同一条记录解码、事件时间与实测 `TPS`（`= live_output_tokens / live_streaming_duration`）过滤谓词：接受已完成步骤 `steps.status == 3`（`DONE`）与经压缩/清理的历史步骤 `steps.status == 5`（`CLEARED`），排除 `6`（`CANCELED`）、`12`（`INTERRUPTED`）与报错/进行中步骤，同时要求 `gen_metadata` 解码有效且无非空白的错误字符串、无非法或超限 `step_payload`、`retries == 0`、实时输出 `live_output_tokens > 0`、`ttft > 0` 且 `live_streaming_duration >= 1.0s`（兼容含工具调用与常规流式回复），状态简码覆盖 `ok` / `clr` / `err` / `canc` / `intr` / `run` / `unk` / `arch`。
-    - `stats summary` 线性插值输出 `TTFT` 与 `TPS` 的 `P10 / P50 / P90` 分位值，并在 `Models` 七列表中统一展示 `Input`（总输入）、`Cached` 与一位小数 `Hit%`（存在未缓存输入时封顶 `99.9%`）。
-    - `stats list` 输出十列紧凑明细表，在 `80..94` 列下自动收紧时间与模型列宽；`--watch` 实时看板独立要求 `>= 80×16`，低于时显示单行过小提示并屏蔽非退出按键（非 watch 输出不受该高度门槛约束）。
+    - `stats summary` 线性插值输出 `TTFT` 与 `TPS` 的 `P10 / P50 / P90` 分位值，宽屏在 `Models` 七列表中统一展示 `Input`（总输入）、`Cached` 与一位小数 `Hit%`（存在未缓存输入时封顶 `99.9%`），检测到 TTY 列宽 `< 80` 时精简为五列（`Model / Reqs / Input / Hit% / Total`）。
+    - `stats list` 宽屏输出十列紧凑明细表，在 `80..94` 列收紧时间与模型列宽，检测到 TTY 列宽 `< 80` 时精简为七列（`Time / Model / In / Hit% / Out / Dur / St`）；`--watch` 实时看板独立要求 `>= 60×16`（低于时显示单行过小提示并屏蔽非退出按键，`60–79` 列复用删列缩减版并缩短底栏，非 watch 输出不设最小尺寸门槛）。
   - 四组互斥窗口参数统一校验：`--recent <N>`（`1..=500`，`stats list` 默认 `10`）、`--range <today|yesterday|<N>d|all>`（`stats summary` 默认 `today`）、`--date <YYYY-MM-DD>` 与 `--from <YYYY-MM-DD> [--to <YYYY-MM-DD>]`。
 
 ---

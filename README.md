@@ -23,10 +23,10 @@
 从本仓库 Releases 下载对应架构（`x86_64` / `aarch64`）的预编译压缩包并校验 SHA256：
 
 ```bash
-VER=v1.4.3
+VER=v1.4.4
 ARCH="$(uname -m)"   # x86_64 或 aarch64
-curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
-curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
+curl -fLO "https://github.com/matrixc7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
+curl -fLO "https://github.com/matrixc7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
 
 sha256sum -c "agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
 tar -xzf "agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
@@ -138,9 +138,9 @@ systemctl --user daemon-reload 2>/dev/null || true
 
 以下同系列项目职责正交，可独立或组合使用：
 
-- **[`agy-context-unlock`](https://github.com/MatrixC7/agy-context-unlock)**：解除命令行工具 `antigravity-cli`（`/usr/bin/agy`）的 256K 本地上下文压缩限制，并支持 `/model` 持久化与 Kettu 等 ACP 无头模式。
-- **[`antigravity-context-unlock`](https://github.com/MatrixC7/antigravity-context-unlock)**：解除 Antigravity 桌面端引擎（`language_server`）的本地上下文自动压缩限制。
-- **[`antigravity-uipatch`](https://github.com/MatrixC7/antigravity-uipatch)**：解锁 Antigravity 桌面端隐藏工作台、开发者持久化开关与上下文用量指示器。
+- **[`agy-context-unlock`](https://github.com/matrixc7/agy-context-unlock)**：解除命令行工具 `antigravity-cli`（`/usr/bin/agy`）的 256K 本地上下文压缩限制，并支持 `/model` 持久化与 Kettu 等 ACP 无头模式。
+- **[`antigravity-context-unlock`](https://github.com/matrixc7/antigravity-context-unlock)**：解除 Antigravity 桌面端引擎（`language_server`）的本地上下文自动压缩限制。
+- **[`antigravity-uipatch`](https://github.com/matrixc7/antigravity-uipatch)**：解锁 Antigravity 桌面端隐藏工作台、开发者持久化开关与上下文用量指示器。
 
 感谢上游项目 [`anglee0323/agy-switch`](https://github.com/anglee0323/agy-switch) 及其贡献者提供的原始领域探索与桌面端参考实现。
 

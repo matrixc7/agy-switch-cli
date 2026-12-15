@@ -1,3 +1,4 @@
+use super::extra_dirs::discover_extra_dirs_db_candidates;
 use super::sqlite::{
     discover_client_db_candidates, load_archive_db, merge_aggregator_into, resolve_client_dir,
     scan_live_database, scan_sqlite_with_retry, ArchiveEntry, ArchivedData, GenerationEvent,
@@ -312,43 +313,78 @@ pub(super) fn flush_unmatched_archive_entries(
     }
 }
 
-pub(super) fn execute_stats_scan_core(
-    home_dir: &Path,
-    source: StatsSource,
-    range_spec: &StatsRangeSpec,
-    tz: &jiff::tz::TimeZone,
-    sink_cap: Option<usize>,
-    archive_row_budget: usize,
-) -> RawScanResult {
+pub(super) struct ScanCoreOpts<'a> {
+    pub(super) home_dir: &'a Path,
+    pub(super) source: StatsSource,
+    pub(super) extra_dirs: &'a [PathBuf],
+    pub(super) range_spec: &'a StatsRangeSpec,
+    pub(super) tz: &'a jiff::tz::TimeZone,
+    pub(super) sink_cap: Option<usize>,
+    pub(super) archive_row_budget: usize,
+}
+
+fn seed_official_default_conv_dirs(gemini_dir: &Path, seen_conv_dirs: &mut HashSet<PathBuf>) {
+    for client_dir_name in [CLI_DIR_NAME, APP_DIR_NAME] {
+        let mut ignored = 0_u64;
+        if let Some(client_dir) = resolve_client_dir(gemini_dir, client_dir_name, &mut ignored) {
+            if let Some(conv_dir) = resolve_client_dir(&client_dir, CONVERSATIONS_DIR, &mut ignored)
+            {
+                if let Ok(canon) = fs::canonicalize(&conv_dir) {
+                    seen_conv_dirs.insert(canon);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn execute_stats_scan_core(opts: &ScanCoreOpts<'_>) -> RawScanResult {
+    let ScanCoreOpts {
+        home_dir,
+        source,
+        extra_dirs,
+        range_spec,
+        tz,
+        sink_cap,
+        archive_row_budget,
+    } = *opts;
     let mut candidate_dbs = Vec::new();
     let mut unreadable_databases = 0_u64;
     let mut app_dir_opt = None;
-    let empty = |unreadable: u64| RawScanResult {
-        scanned_sources: HashSet::new(),
-        generations_scanned: 0,
-        skipped_large_records: 0,
-        unreadable_databases: unreadable,
-        agg: StatsAggregator::with_sink_cap(sink_cap),
-    };
+    let mut seen_conv_dirs: HashSet<PathBuf> = HashSet::new();
 
-    let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
-        Probe::Ready(p) => p,
-        Probe::Skip => return empty(0),
-        Probe::Unreadable => return empty(1),
-    };
-
-    for &(dir_name, is_app) in source_client_specs(source) {
-        if let Some(dir) = resolve_client_dir(&gemini_dir, dir_name, &mut unreadable_databases) {
-            discover_client_db_candidates(
-                &dir,
-                dir_name,
-                &mut candidate_dbs,
-                &mut unreadable_databases,
-            );
-            if is_app {
-                app_dir_opt = Some(dir);
+    match resolve_trusted_stats_gemini_dir(home_dir) {
+        Probe::Ready(gemini_dir) => {
+            for &(dir_name, is_app) in source_client_specs(source) {
+                if let Some(dir) =
+                    resolve_client_dir(&gemini_dir, dir_name, &mut unreadable_databases)
+                {
+                    discover_client_db_candidates(
+                        &dir,
+                        dir_name,
+                        &mut seen_conv_dirs,
+                        &mut candidate_dbs,
+                        &mut unreadable_databases,
+                    );
+                    if is_app {
+                        app_dir_opt = Some(dir);
+                    }
+                }
             }
+            seed_official_default_conv_dirs(&gemini_dir, &mut seen_conv_dirs);
         }
+        Probe::Skip => {}
+        Probe::Unreadable => {
+            unreadable_databases = unreadable_databases.saturating_add(1);
+        }
+    }
+
+    if source != StatsSource::App && !extra_dirs.is_empty() {
+        discover_extra_dirs_db_candidates(
+            extra_dirs,
+            &mut seen_conv_dirs,
+            &mut candidate_dbs,
+            &mut unreadable_databases,
+        );
     }
 
     let mut archived = ArchivedData::default();
@@ -438,12 +474,30 @@ pub fn collect_token_stats_at(
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
 ) -> StatsViewDto {
-    collect_token_stats_at_with_budget(home_dir, source, range_spec, now, MAX_ARCHIVE_ROWS)
+    collect_token_stats_at_with_extra_dirs(home_dir, source, &[], range_spec, now)
 }
 
-pub(super) fn collect_token_stats_at_with_budget(
+pub fn collect_token_stats_at_with_extra_dirs(
     home_dir: &Path,
     source: StatsSource,
+    extra_dirs: &[PathBuf],
+    range_spec: &StatsRangeSpec,
+    now: &jiff::Zoned,
+) -> StatsViewDto {
+    collect_token_stats_at_with_budget_and_extra(
+        home_dir,
+        source,
+        extra_dirs,
+        range_spec,
+        now,
+        MAX_ARCHIVE_ROWS,
+    )
+}
+
+pub(super) fn collect_token_stats_at_with_budget_and_extra(
+    home_dir: &Path,
+    source: StatsSource,
+    extra_dirs: &[PathBuf],
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
     archive_row_budget: usize,
@@ -461,14 +515,15 @@ pub(super) fn collect_token_stats_at_with_budget(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = execute_stats_scan_core(
+    } = execute_stats_scan_core(&ScanCoreOpts {
         home_dir,
         source,
+        extra_dirs,
         range_spec,
-        &tz,
+        tz: &tz,
         sink_cap,
         archive_row_budget,
-    );
+    });
 
     if let Some(sink) = agg.record_sink.take() {
         for rec in sink.into_newest_first_vec() {
@@ -549,12 +604,23 @@ pub(super) fn collect_token_stats_at_with_budget(
             &tz,
         ),
         tz,
+        has_extra_dirs: source != StatsSource::App && !extra_dirs.is_empty(),
     }
 }
 
 pub fn collect_token_stats_list_at(
     home_dir: &Path,
     source: StatsSource,
+    range_spec: &StatsRangeSpec,
+    now: &jiff::Zoned,
+) -> StatsListViewDto {
+    collect_token_stats_list_at_with_extra_dirs(home_dir, source, &[], range_spec, now)
+}
+
+pub fn collect_token_stats_list_at_with_extra_dirs(
+    home_dir: &Path,
+    source: StatsSource,
+    extra_dirs: &[PathBuf],
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
 ) -> StatsListViewDto {
@@ -571,14 +637,15 @@ pub fn collect_token_stats_list_at(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = execute_stats_scan_core(
+    } = execute_stats_scan_core(&ScanCoreOpts {
         home_dir,
         source,
+        extra_dirs,
         range_spec,
-        &tz,
-        Some(cap),
-        MAX_ARCHIVE_ROWS,
-    );
+        tz: &tz,
+        sink_cap: Some(cap),
+        archive_row_budget: MAX_ARCHIVE_ROWS,
+    });
 
     let sink = agg
         .record_sink
@@ -658,5 +725,6 @@ pub fn collect_token_stats_list_at(
             &tz,
         ),
         tz,
+        has_extra_dirs: source != StatsSource::App && !extra_dirs.is_empty(),
     }
 }

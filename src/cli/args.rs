@@ -419,6 +419,10 @@ pub struct StatsWindowArgs {
         value_parser = clap::value_parser!(u64).range(1..=MAX_STATS_WATCH_INTERVAL_SECS)
     )]
     pub watch: Option<u64>,
+
+    /// Additional local session directory to scan (repeatable; merges with `config.json` `stats.extra_dirs`)
+    #[arg(long = "extra-dir", value_name = "PATH")]
+    pub extra_dirs: Vec<String>,
 }
 
 impl StatsWindowArgs {

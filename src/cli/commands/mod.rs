@@ -73,6 +73,29 @@ pub(super) struct CommandCtx<'a> {
     pub(super) backend: &'a dyn CredentialBackend,
     pub(super) explicit_file_backend: bool,
     pub(super) now_unix: i64,
+    pub(super) stats_extra_dirs: &'a [String],
+}
+
+fn sanitize_stats_config_error(err: &CliError) -> CliError {
+    if err.message.contains("Unsupported `backend` setting") {
+        CliError::data(
+            "Unsupported `backend` setting in `config.json`. Supported values: `auto`, `dual`, `file`, `keyring`.",
+        )
+    } else if err.message.contains("Unsupported `slot` setting") {
+        CliError::data(
+            "Unsupported `slot` setting in `config.json`. Supported values: `auto`, `cli`, `app`.",
+        )
+    } else if err.is_code(crate::error::codes::DATA_ERROR) {
+        CliError::data(
+            "Invalid `config.json`: verify JSON syntax and `stats.extra_dirs` string array.",
+        )
+    } else {
+        CliError::new(
+            err.exit_code,
+            err.error_code.clone(),
+            "Cannot read `config.json`: verify file permissions and accessibility.",
+        )
+    }
 }
 
 fn command_uses_backend(cmd: &Commands) -> bool {
@@ -114,6 +137,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
     }
     let base_repo = StoreRepository::new(base_paths.clone());
 
+    let mut stats_extra_dirs = Vec::new();
     let (cfg_backend, cfg_slot) = if matches!(cli.command, Commands::Status) {
         let cfg = base_repo.read_config().ok();
         (
@@ -121,20 +145,11 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             cfg.as_ref().and_then(|c| c.slot.clone()),
         )
     } else if matches!(cli.command, Commands::Stats(_)) {
-        match base_repo.read_config() {
-            Ok(cfg) => (cfg.backend, cfg.slot),
-            Err(e) if e.message.contains("Unsupported `backend` setting") => {
-                return Err(CliError::data(
-                    "Unsupported `backend` setting in `config.json`. Supported values: `auto`, `dual`, `file`, `keyring`.",
-                ));
-            }
-            Err(e) if e.message.contains("Unsupported `slot` setting") => {
-                return Err(CliError::data(
-                    "Unsupported `slot` setting in `config.json`. Supported values: `auto`, `cli`, `app`.",
-                ));
-            }
-            Err(_) => (None, None),
-        }
+        let cfg = base_repo
+            .read_config()
+            .map_err(|err| sanitize_stats_config_error(&err))?;
+        stats_extra_dirs = cfg.stats.extra_dirs;
+        (cfg.backend, cfg.slot)
     } else {
         let cfg = base_repo.read_config()?;
         (cfg.backend, cfg.slot)
@@ -196,6 +211,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         backend,
         explicit_file_backend,
         now_unix,
+        stats_extra_dirs: &stats_extra_dirs,
     };
     match &cli.command {
         Commands::Status => {

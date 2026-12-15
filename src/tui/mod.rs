@@ -2,8 +2,10 @@ mod actions;
 mod compact;
 mod detail;
 mod input;
+mod prompt;
 mod render;
 mod state;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -45,12 +47,14 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use input::*;
+use prompt::*;
 use render::*;
 use state::*;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use table::*;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct RawModeGuard {
@@ -103,6 +107,37 @@ pub(super) const MAX_TUI_EXPORT_PATH_CHARS: usize = 512;
 /// `export_transfer_bundle_file`) and integrates OS signal streams
 /// (`SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`) so terminal `ECHO` and alternate screen are reliably
 /// restored even on external signal termination!
+#[derive(Default)]
+struct TuiLoopState {
+    cursor_idx: usize,
+    scroll_offset: usize,
+    detail_view: bool,
+    detail_scroll: usize,
+    marked_ids: HashSet<String>,
+    transient_status: TransientStatus,
+    pending_confirm: Option<PendingTuiConfirm>,
+    last_frame: Option<FrameRenderMeta>,
+    hidden_too_small: bool,
+    pending_input: Option<PendingTuiInput>,
+}
+
+impl TuiLoopState {
+    fn as_refs(&mut self) -> TuiUiRefs<'_> {
+        TuiUiRefs {
+            cursor_idx: &mut self.cursor_idx,
+            scroll_offset: &mut self.scroll_offset,
+            detail_view: &mut self.detail_view,
+            detail_scroll: &mut self.detail_scroll,
+            marked_ids: &mut self.marked_ids,
+            transient_status: &mut self.transient_status,
+            pending_confirm: &mut self.pending_confirm,
+            last_frame: &mut self.last_frame,
+            hidden_too_small: &mut self.hidden_too_small,
+            pending_input: &mut self.pending_input,
+        }
+    }
+}
+
 pub async fn run_interactive_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
@@ -112,46 +147,26 @@ pub async fn run_interactive_tui(
     let mut exit_sigs = ExitSignals::install();
 
     let _guard = RawModeGuard::enter()?;
-    let mut cursor_idx: usize = 0;
-    let mut scroll_offset: usize = 0;
-    let mut detail_view = false;
-    let mut detail_scroll: usize = 0;
-    let mut marked_ids: HashSet<String> = HashSet::new();
-    let mut transient_status = TransientStatus::default();
-    let mut pending_confirm: Option<PendingTuiConfirm> = None;
-    let mut last_frame: Option<FrameRenderMeta> = None;
-    let mut hidden_too_small = false;
-    let mut pending_input: Option<PendingTuiInput> = None;
+    let mut st = TuiLoopState::default();
     let mut last_redraw = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     let mut force_redraw = true;
 
     loop {
-        if pending_input.is_none()
-            && pending_confirm.is_none()
-            && transient_status.expire_if_due(Instant::now())
+        if st.pending_input.is_none()
+            && st.pending_confirm.is_none()
+            && st.transient_status.expire_if_due(Instant::now())
         {
             force_redraw = true;
         }
         let polled_size = query_live_terminal_size().unwrap_or((0, 0));
-        if last_frame.is_some_and(|f| f.size != polled_size) {
+        if st.last_frame.is_some_and(|f| f.size != polled_size) {
             force_redraw = true;
         }
 
         if force_redraw || last_redraw.elapsed() >= Duration::from_millis(250) {
-            let mut ui = TuiUiRefs {
-                cursor_idx: &mut cursor_idx,
-                scroll_offset: &mut scroll_offset,
-                detail_view: &mut detail_view,
-                detail_scroll: &mut detail_scroll,
-                marked_ids: &mut marked_ids,
-                transient_status: &mut transient_status,
-                pending_confirm: &mut pending_confirm,
-                last_frame: &mut last_frame,
-                hidden_too_small: &mut hidden_too_small,
-                pending_input: &mut pending_input,
-            };
+            let mut ui = st.as_refs();
             if redraw_tui_frame(repo, backend, &mut ui)? {
                 break;
             }
@@ -173,18 +188,20 @@ pub async fn run_interactive_tui(
         let key = match ev {
             Event::Resize(_, _) => {
                 let live_size = query_live_terminal_size().unwrap_or((0, 0));
-                if last_frame.is_some_and(|f| f.layout == TuiLayout::TooSmall)
+                if st
+                    .last_frame
+                    .is_some_and(|f| f.layout == TuiLayout::TooSmall)
                     || resolve_layout(live_size.0, live_size.1) == TuiLayout::TooSmall
                 {
-                    hidden_too_small = true;
+                    st.hidden_too_small = true;
                 }
                 invalidate_prompts_on_resize(
                     live_size,
-                    &mut pending_confirm,
-                    &mut pending_input,
-                    &mut transient_status,
+                    &mut st.pending_confirm,
+                    &mut st.pending_input,
+                    &mut st.transient_status,
                 );
-                last_frame = None;
+                st.last_frame = None;
                 force_redraw = true;
                 continue;
             }
@@ -207,69 +224,50 @@ pub async fn run_interactive_tui(
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && key.code == KeyCode::Char('q'));
 
-        let rendered_matches_live =
-            last_frame.is_some_and(|f| f.size == live_size && f.layout != TuiLayout::TooSmall);
+        let rendered_matches_live = st
+            .last_frame
+            .is_some_and(|f| f.size == live_size && f.layout != TuiLayout::TooSmall);
         if live_layout == TuiLayout::TooSmall || !rendered_matches_live {
-            if last_frame.is_some_and(|f| f.layout == TuiLayout::TooSmall)
+            if st
+                .last_frame
+                .is_some_and(|f| f.layout == TuiLayout::TooSmall)
                 || live_layout == TuiLayout::TooSmall
             {
-                hidden_too_small = true;
+                st.hidden_too_small = true;
             }
-            if last_frame.is_none_or(|f| f.size != live_size) {
+            if st.last_frame.is_none_or(|f| f.size != live_size) {
                 invalidate_prompts_on_resize(
                     live_size,
-                    &mut pending_confirm,
-                    &mut pending_input,
-                    &mut transient_status,
+                    &mut st.pending_confirm,
+                    &mut st.pending_input,
+                    &mut st.transient_status,
                 );
-                last_frame = None;
+                st.last_frame = None;
                 force_redraw = true;
             }
             if live_layout == TuiLayout::TooSmall {
-                pending_confirm = None;
-                pending_input = None;
+                st.pending_confirm = None;
+                st.pending_input = None;
             }
             if is_too_small_quit {
                 break;
             }
             continue;
         }
-        let active_frame = last_frame.expect("checked rendered_matches_live");
+        let active_frame = st.last_frame.expect("checked rendered_matches_live");
 
-        if let Some(inp) = pending_input.take() {
+        if let Some(inp) = st.pending_input.take() {
             force_redraw = true;
-            let mut ui = TuiUiRefs {
-                cursor_idx: &mut cursor_idx,
-                scroll_offset: &mut scroll_offset,
-                detail_view: &mut detail_view,
-                detail_scroll: &mut detail_scroll,
-                marked_ids: &mut marked_ids,
-                transient_status: &mut transient_status,
-                pending_confirm: &mut pending_confirm,
-                last_frame: &mut last_frame,
-                hidden_too_small: &mut hidden_too_small,
-                pending_input: &mut pending_input,
-            };
+            let mut ui = st.as_refs();
             if drain_pending_input(inp, key, active_frame.size, repo, backend, &mut ui)? {
                 break;
             }
             continue;
         }
 
-        if let Some(pending) = pending_confirm.take() {
+        if let Some(pending) = st.pending_confirm.take() {
             force_redraw = true;
-            let mut ui = TuiUiRefs {
-                cursor_idx: &mut cursor_idx,
-                scroll_offset: &mut scroll_offset,
-                detail_view: &mut detail_view,
-                detail_scroll: &mut detail_scroll,
-                marked_ids: &mut marked_ids,
-                transient_status: &mut transient_status,
-                pending_confirm: &mut pending_confirm,
-                last_frame: &mut last_frame,
-                hidden_too_small: &mut hidden_too_small,
-                pending_input: &mut pending_input,
-            };
+            let mut ui = st.as_refs();
             handle_pending_confirm(pending, key, active_frame, repo, backend, &mut ui);
             continue;
         }
@@ -290,61 +288,62 @@ pub async fn run_interactive_tui(
         let (snap, session_id, rotated_active_id, runtime_st) = load_tui_state(
             repo,
             backend,
-            &mut marked_ids,
-            &mut cursor_idx,
-            &mut detail_view,
-            &mut detail_scroll,
+            &mut st.marked_ids,
+            &mut st.cursor_idx,
+            &mut st.detail_view,
+            &mut st.detail_scroll,
         )?;
         force_redraw = true;
-        let make_frame = || TuiLiveFrame {
-            repo,
-            backend,
-            accounts: &snap.accounts,
-            session_id: &session_id,
-            rotated_active_id: rotated_active_id.as_deref(),
-            runtime_st: &runtime_st,
-            marked_ids: &marked_ids,
-            detail_view,
-            cursor_idx,
-        };
 
         match key.code {
             KeyCode::Char('q') => break,
             KeyCode::Char(' ') => {
-                if let Some(target) = snap.accounts.get(cursor_idx) {
-                    if !marked_ids.remove(&target.id) {
-                        marked_ids.insert(target.id.clone());
+                if let Some(target) = snap.accounts.get(st.cursor_idx) {
+                    if !st.marked_ids.remove(&target.id) {
+                        st.marked_ids.insert(target.id.clone());
                     }
                 }
                 continue;
             }
             KeyCode::Char('l') => {
-                if let Some(target) = snap.accounts.get(cursor_idx) {
+                if let Some(target) = snap.accounts.get(st.cursor_idx) {
                     let initial = target
                         .custom_label
                         .as_deref()
                         .map(|s| terminal_text(s).trim().to_string())
                         .unwrap_or_default();
-                    pending_input = Some(PendingTuiInput::EditLabel {
+                    st.pending_input = Some(PendingTuiInput::EditLabel {
                         account_id: target.id.clone(),
                         email: target.email.clone(),
                         buffer: initial,
                     });
-                } else if !detail_view {
-                    transient_status.set_info("No account to label.".into(), Instant::now());
+                } else if !st.detail_view {
+                    st.transient_status
+                        .set_info("No account to label.".into(), Instant::now());
                 }
                 continue;
             }
             KeyCode::Enter | KeyCode::Char('s') => {
-                if let Some(target) = snap.accounts.get(cursor_idx) {
+                if let Some(target) = snap.accounts.get(st.cursor_idx) {
+                    let frame = TuiLiveFrame {
+                        repo,
+                        backend,
+                        accounts: &snap.accounts,
+                        session_id: &session_id,
+                        rotated_active_id: rotated_active_id.as_deref(),
+                        runtime_st: &runtime_st,
+                        marked_ids: &st.marked_ids,
+                        detail_view: st.detail_view,
+                        cursor_idx: st.cursor_idx,
+                    };
                     run_single_switch_in_tui(
-                        &make_frame(),
-                        &mut detail_scroll,
-                        &mut scroll_offset,
+                        &frame,
+                        &mut st.detail_scroll,
+                        &mut st.scroll_offset,
                         target,
-                        &mut transient_status,
+                        &mut st.transient_status,
                     );
-                    last_frame = None;
+                    st.last_frame = None;
                 }
                 continue;
             }
@@ -353,29 +352,41 @@ pub async fn run_interactive_tui(
                     &snap.accounts,
                     &session_id,
                     rotated_active_id.as_deref(),
-                    cursor_idx,
+                    st.cursor_idx,
                 ) {
                     Ok(target) => {
+                        let frame = TuiLiveFrame {
+                            repo,
+                            backend,
+                            accounts: &snap.accounts,
+                            session_id: &session_id,
+                            rotated_active_id: rotated_active_id.as_deref(),
+                            runtime_st: &runtime_st,
+                            marked_ids: &st.marked_ids,
+                            detail_view: st.detail_view,
+                            cursor_idx: st.cursor_idx,
+                        };
                         let res = run_single_refresh_in_tui(
-                            &make_frame(),
+                            &frame,
                             TuiRefreshOpts {
                                 explicit_file_backend,
                                 proxy_override: proxy_override.as_deref(),
                             },
                             TuiViewStateMut {
-                                detail_scroll: &mut detail_scroll,
-                                scroll_offset: &mut scroll_offset,
-                                transient_status: &mut transient_status,
+                                detail_scroll: &mut st.detail_scroll,
+                                scroll_offset: &mut st.scroll_offset,
+                                transient_status: &mut st.transient_status,
                             },
                             target,
                             &mut exit_sigs,
                         )
                         .await;
-                        last_frame = None;
+                        st.last_frame = None;
                         res
                     }
                     Err(hint) => {
-                        transient_status.set_info(hint.to_string(), Instant::now());
+                        st.transient_status
+                            .set_info(hint.to_string(), Instant::now());
                         false
                     }
                 };
@@ -387,13 +398,13 @@ pub async fn run_interactive_tui(
             _ => {}
         }
 
-        if detail_view {
+        if st.detail_view {
             if !handle_detail_key(
                 key.code,
                 snap.accounts.len(),
-                &mut cursor_idx,
-                &mut detail_view,
-                &mut detail_scroll,
+                &mut st.cursor_idx,
+                &mut st.detail_view,
+                &mut st.detail_scroll,
             ) {
                 force_redraw = false;
             }
@@ -406,13 +417,13 @@ pub async fn run_interactive_tui(
             snap: &snap,
             session_id: &session_id,
             live_size,
-            cursor_idx: &mut cursor_idx,
-            detail_view: &mut detail_view,
-            detail_scroll: &mut detail_scroll,
-            marked_ids: &mut marked_ids,
-            transient_status: &mut transient_status,
-            pending_input: &mut pending_input,
-            pending_confirm: &mut pending_confirm,
+            cursor_idx: &mut st.cursor_idx,
+            detail_view: &mut st.detail_view,
+            detail_scroll: &mut st.detail_scroll,
+            marked_ids: &mut st.marked_ids,
+            transient_status: &mut st.transient_status,
+            pending_input: &mut st.pending_input,
+            pending_confirm: &mut st.pending_confirm,
         };
         match handle_normal_key(key.code, &mut normal_ctx) {
             NormalKeyAction::Quit => break,

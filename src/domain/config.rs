@@ -11,6 +11,12 @@ fn default_config_schema_version() -> u32 {
 /// supporting Blueprint §6.2 item 1 (`network.proxy_url`) and §4.3 item 1 (OAuth client extensions).
 /// Deliberately omits `#[serde(deny_unknown_fields)]` so legacy fields (such as old `targets` or
 /// `notifications` entries) are silently ignored without breaking upgrades.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsFileConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadlessConfig {
     #[serde(default = "default_config_schema_version")]
@@ -25,6 +31,8 @@ pub struct HeadlessConfig {
     pub network: NetworkConfig,
     #[serde(default)]
     pub oauth: OAuthFileConfig,
+    #[serde(default)]
+    pub stats: StatsFileConfig,
 }
 
 impl Default for HeadlessConfig {
@@ -35,6 +43,7 @@ impl Default for HeadlessConfig {
             slot: None,
             network: NetworkConfig::default(),
             oauth: OAuthFileConfig::default(),
+            stats: StatsFileConfig::default(),
         }
     }
 }
@@ -145,6 +154,7 @@ mod tests {
                     required_scopes: None,
                 }],
             },
+            stats: StatsFileConfig::default(),
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("PROXY_PASS_SECRET"));

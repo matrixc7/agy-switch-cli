@@ -111,7 +111,7 @@ pub(super) fn build_account_detail_lines(
         push_wrapped_detail_field(
             &mut lines,
             "Reason  : ",
-            "Google 403 VALIDATION_REQUIRED — switch in, open agy to verify, press r.",
+            "Google 403 VALIDATION_REQUIRED — switch, open agy to verify, press r.",
             inner_width,
         );
     }

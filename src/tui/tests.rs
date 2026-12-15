@@ -174,16 +174,21 @@ fn layout_threshold_matrix_and_confirmation_visibility_bounds() {
     for (cols, rows, expected_layout, export_ok) in [
         (1u16, 1u16, TuiLayout::TooSmall, false),
         (40, 10, TuiLayout::TooSmall, false),
-        (59, 12, TuiLayout::TooSmall, false),
-        (60, 11, TuiLayout::TooSmall, false),
+        (47, 12, TuiLayout::TooSmall, false),
+        (48, 11, TuiLayout::TooSmall, false),
         (120, 11, TuiLayout::TooSmall, false),
-        (60, 12, TuiLayout::Compact, false),
-        (64, 16, TuiLayout::Compact, false),
-        (72, 20, TuiLayout::Compact, false),
-        (79, 24, TuiLayout::Compact, false),
-        (80, 16, TuiLayout::Compact, false),
-        (80, 19, TuiLayout::Compact, false),
-        (120, 16, TuiLayout::Compact, false),
+        (48, 12, TuiLayout::CompactBorderless, false),
+        (59, 12, TuiLayout::CompactBorderless, false),
+        (59, 24, TuiLayout::CompactBorderless, false),
+        (60, 12, TuiLayout::CompactBorderless, false),
+        (60, 15, TuiLayout::CompactBorderless, false),
+        (80, 15, TuiLayout::CompactBorderless, false),
+        (60, 16, TuiLayout::CompactBordered, false),
+        (72, 20, TuiLayout::CompactBordered, false),
+        (79, 24, TuiLayout::CompactBordered, false),
+        (80, 16, TuiLayout::CompactBordered, false),
+        (80, 19, TuiLayout::CompactBordered, false),
+        (120, 16, TuiLayout::CompactBordered, false),
         (80, 20, TuiLayout::Standard, false),
         (80, 23, TuiLayout::Standard, false),
         (80, 24, TuiLayout::Standard, true),
@@ -214,7 +219,7 @@ fn layout_threshold_matrix_and_confirmation_visibility_bounds() {
                 assert_eq!(lines.len(), 1);
                 assert!(!frame.contains("PLAINTEXT"));
                 if cols >= 40 {
-                    assert!(frame.contains("need 60x12"));
+                    assert!(frame.contains("need 48x12"));
                 }
             } else if export_ok {
                 assert!(frame.contains("PLAINTEXT tokens [y/N]"));
@@ -328,19 +333,23 @@ fn supported_viewport_bounds_scrolling_height_and_unicode_truncation() {
     let mut marked = HashSet::new();
     marked.insert(accounts[8].id.clone());
 
-    // Compact 60x12 with 3 quota pools shows 5 visible account rows and keeps cursor/marks visible.
+    // CompactBorderless 48x12 with 3 quota pools shows 5 visible account rows and tight quotas.
     let (mut s, mut d) = (0, 0);
     for cur in [0usize, 8, 17] {
         let cfg = TestRender {
             cursor_idx: cur,
             ..TestRender::new(&accounts, &sess, "file", &marked, now)
         };
-        let (frame, meta) = cfg.render_with_meta(&mut s, &mut d, 60, 12);
-        let lines = assert_bounds(&frame, 60, 12);
-        assert_eq!(meta.layout, TuiLayout::Compact);
+        let (frame, meta) = cfg.render_with_meta(&mut s, &mut d, 48, 12);
+        let lines = assert_bounds(&frame, 48, 12);
+        assert_eq!(meta.layout, TuiLayout::CompactBorderless);
         assert!(lines.iter().any(|l| l.starts_with("Sel  #")));
+        assert!(!frame.contains('┌'));
         assert!(
-            frame.contains("Gemini") && frame.contains("Claude/GPT") && frame.contains("Argon")
+            frame.contains("Gemini")
+                && frame.contains("Claude/GPT")
+                && frame.contains("Argon")
+                && frame.contains("Wk")
         );
         assert!(frame.contains(&format!("{}/18", cur + 1)));
         assert!(frame.contains('>'));
@@ -348,17 +357,37 @@ fn supported_viewport_bounds_scrolling_height_and_unicode_truncation() {
         let hdr_pos = lines
             .iter()
             .position(|l| l.starts_with("Sel  #"))
-            .expect("missing compact header");
+            .expect("missing borderless header");
         let keys_pos = lines
             .iter()
-            .position(|l| l.starts_with("↑↓ select"))
-            .expect("missing compact keys line");
+            .position(|l| l.starts_with("↑↓ Enter"))
+            .expect("missing ultra-narrow keys line");
         assert_eq!(
             keys_pos - hdr_pos - 1,
             5,
-            "60x12 with 3 pools must show 5 accounts:\n{frame}"
+            "48x12 with 3 pools must show 5 accounts:\n{frame}"
         );
     }
+
+    // CompactBordered 60x16 renders a 4-column bordered table without Last Used and preserves borders.
+    let (mut bs, mut bd) = (0, 0);
+    let mut b_heights = HashSet::new();
+    for cur in [0usize, 8, 17] {
+        let cfg = TestRender {
+            cursor_idx: cur,
+            ..TestRender::new(&accounts, &sess, "file", &marked, now)
+        };
+        let (frame, meta) = cfg.render_with_meta(&mut bs, &mut bd, 60, 16);
+        let lines = assert_bounds(&frame, 60, 16);
+        assert_eq!(meta.layout, TuiLayout::CompactBordered);
+        b_heights.insert(lines.len());
+        assert!(lines.iter().any(|l| l.starts_with('┌') && l.ends_with('┐')));
+        assert!(lines.iter().any(|l| l.starts_with('└') && l.ends_with('┘')));
+        assert!(frame.contains("Email") && frame.contains("State"));
+        assert!(!frame.contains("Last Used"));
+        assert!(frame.contains(&format!("{}/18", cur + 1)));
+    }
+    assert_eq!(b_heights.len(), 1, "60x16 height must stay constant");
 
     // Standard viewports keep constant frame height across scroll positions and UUID >= 152 cols.
     for (cols, rows) in [(80u16, 20u16), (80, 24), (120, 24), (151, 28), (152, 28)] {
@@ -391,10 +420,10 @@ fn supported_viewport_bounds_scrolling_height_and_unicode_truncation() {
     assert_eq!(truncate_to_cols("abcdef", 1), "…");
     assert_eq!(truncate_to_cols("abcdef", 0), "");
 
-    // Empty and single-account stores render cleanly in both Compact 60x12 and Standard 80x24.
+    // Empty and single-account stores render cleanly across borderless, bordered compact, and standard.
     let empty_set = HashSet::new();
     let empty_sess = SessionIdentity::Uninitialized;
-    for (cols, rows) in [(60u16, 12u16), (80, 24)] {
+    for (cols, rows) in [(48u16, 12u16), (60, 16), (80, 24)] {
         let (mut s, mut d) = (0, 0);
         let empty_frame = TestRender::new(&[], &empty_sess, "app", &empty_set, now)
             .render(&mut s, &mut d, cols, rows);
@@ -470,18 +499,27 @@ fn detail_card_quota_header_last_used_and_verify_blocked_notice_fit_80_cols() {
     assert!(detail_frame.contains("Gemini"));
     assert!(detail_frame.contains("Claude/GPT"));
 
-    // Compact 60x12 detail view is borderless, wraps verify-blocked warning and keeps quotas readable.
+    // Borderless 48x12 detail wraps verify-blocked warning; 60x16 renders a bordered detail card.
     let compact_detail_cfg = TestRender {
         detail_view: true,
         cursor_idx: 1,
         ..TestRender::new(&accounts, &sess, "file", &marked, now)
     };
     let (mut cs, mut cd) = (0, 0);
-    let compact_detail = compact_detail_cfg.render(&mut cs, &mut cd, 60, 12);
-    assert_bounds(&compact_detail, 60, 12);
+    let compact_detail = compact_detail_cfg.render(&mut cs, &mut cd, 48, 12);
+    assert_bounds(&compact_detail, 48, 12);
     assert!(compact_detail.contains("VALIDATION_REQUIRED"));
     assert!(compact_detail.contains("press r"));
     assert!(!compact_detail.contains('┌'));
+
+    let (mut bs, mut bd) = (0, 0);
+    let (bordered_detail, b_meta) = compact_detail_cfg.render_with_meta(&mut bs, &mut bd, 60, 16);
+    let bd_lines = assert_bounds(&bordered_detail, 60, 16);
+    assert_eq!(b_meta.layout, TuiLayout::CompactBordered);
+    assert!(bd_lines
+        .iter()
+        .any(|l| l.starts_with('┌') && l.ends_with('┐')));
+    assert!(bordered_detail.contains("VALIDATION_REQUIRED"));
 
     // Active account compact detail shows readable quota percentage and reset at 60 cols.
     let active_detail_lines =

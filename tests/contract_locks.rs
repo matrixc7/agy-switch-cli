@@ -1760,16 +1760,23 @@ fn tui_pty_mark_export_label_and_detail_view() {
     assert!(pty.echo_enabled());
 
     // 5. Real PTY threshold checks: 80x24 allows plaintext export; 80x23 renders Standard, 79x24
-    //    renders Compact (both immediately reject `O` export), and 59x12 shows TooSmall and exits via `q`.
+    //    renders CompactBordered, 48x12 renders CompactBorderless (all reject `O` export), and 47x12 shows TooSmall.
     for (ws_col, ws_row, rel_file, ready_needle, expect_created) in [
         (80u16, 24u16, "min-80x24-export.json", "Manage :", true),
         (80u16, 23u16, "short-80x23-export.json", "Manage :", false),
-        (79u16, 24u16, "narrow-79x24-export.json", "Sel  #", false),
+        (79u16, 24u16, "narrow-79x24-export.json", "┌", false),
         (
-            59u16,
+            48u16,
             12u16,
-            "tiny-59x12-export.json",
-            "Too small 59x12",
+            "borderless-48x12-export.json",
+            "Sel  #",
+            false,
+        ),
+        (
+            47u16,
+            12u16,
+            "tiny-47x12-export.json",
+            "Too small 47x12",
             false,
         ),
     ] {
@@ -1803,7 +1810,7 @@ fn tui_pty_mark_export_label_and_detail_view() {
                 fs::metadata(&target_file).unwrap().permissions().mode() & 0o777,
                 0o600
             );
-        } else if ws_col >= 60 && ws_row >= 12 {
+        } else if ws_col >= 48 && ws_row >= 12 {
             npty.send(b"O");
             let refused = npty.wait_for_text(&mut buf, "80x24", 50);
             assert!(
@@ -1898,13 +1905,13 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     let mut cmd = env.cli_cmd();
     cmd.env("AGY_SWITCH_CLI_AGY_BIN", &fake_agy)
         .args(["--backend", "file", "tui"]);
-    let mut pty = PtyChild::spawn(cmd, 59, 12, true);
+    let mut pty = PtyChild::spawn(cmd, 47, 12, true);
     let mut screen = Vec::new();
 
-    // 1. In TooSmall (59x12), queued business keys (both full burst and `Down x y`) must be
+    // 1. In TooSmall (47x12), queued business keys (both full burst and `Down x y`) must be
     //    discarded on recovery without mutating store, order, active slot, or invoking refresh.
-    let small_scr = pty.wait_for_text(&mut screen, "Too small 59x12", 80);
-    assert!(small_scr.contains("need 60x12"));
+    let small_scr = pty.wait_for_text(&mut screen, "Too small 47x12", 80);
+    assert!(small_scr.contains("need 48x12"));
     pty.send(b"ds\r]xyr");
     screen.clear();
     pty.resize(80, 24);
@@ -1920,8 +1927,8 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
 
     // Repeat with `Down x y` sent in TooSmall immediately followed by recovery to 80x24.
     screen.clear();
-    pty.resize(59, 12);
-    pty.wait_for_text(&mut screen, "Too small 59x12", 80);
+    pty.resize(47, 12);
+    pty.wait_for_text(&mut screen, "Too small 47x12", 80);
     pty.send(b"\x1b[Bxy");
     screen.clear();
     pty.resize(80, 24);
@@ -1949,15 +1956,15 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     assert!(paths.active_slot_file.exists());
     assert!(!call_log.exists(), "TooSmall must not trigger refresh");
 
-    // 2. Delete confirm at 80x24 -> resize to 120x16 Compact -> `y` -> back to 80x24 -> `y`: no delete.
+    // 2. Delete confirm at 80x24 -> resize to 60x16 CompactBordered -> `y` -> back to 80x24 -> `y`: no delete.
     screen.clear();
     pty.send(b"\x1b[Bx");
     let del_prompt = pty.wait_for_text(&mut screen, "Delete bob@example.com", 60);
     assert!(del_prompt.contains("[y/N]"));
     screen.clear();
-    pty.resize(120, 16);
-    let compact_after_resize = pty.wait_for_text(&mut screen, "Sel  #", 80);
-    assert!(compact_after_resize.contains("Sel  #"));
+    pty.resize(60, 16);
+    let compact_after_resize = pty.wait_for_text(&mut screen, "┌", 80);
+    assert!(compact_after_resize.contains("┌") && !compact_after_resize.contains("Last Used"));
     pty.send(b"y");
     screen.clear();
     pty.resize(80, 24);
@@ -1985,14 +1992,14 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     }
     assert_eq!(repo.read_snapshot().unwrap().accounts.len(), 3);
 
-    // 3. Round-trip resize without pressing keys in between: `D` confirm -> 59x12 -> 80x24 -> `y`.
+    // 3. Round-trip resize without pressing keys in between: `D` confirm -> 47x12 -> 80x24 -> `y`.
     screen.clear();
     pty.send(b"D");
     let dis_prompt = pty.wait_for_text(&mut screen, "Disable all", 60);
     assert!(dis_prompt.contains("[y/N]"));
     screen.clear();
-    pty.resize(59, 12);
-    pty.wait_for_text(&mut screen, "Too small 59x12", 80);
+    pty.resize(47, 12);
+    pty.wait_for_text(&mut screen, "Too small 47x12", 80);
     screen.clear();
     pty.resize(80, 24);
     pty.wait_for_text(&mut screen, "Manage :", 80);
@@ -2030,7 +2037,7 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     pty.wait_for_text(&mut screen, "1 marked", 60);
     assert!(!shrink_export.exists());
 
-    // 5. Compact 60x12 label edit -> shrink to 60x11 -> Enter -> label unchanged; mark preserved; Ctrl+D exits cleanly.
+    // 5. Borderless 48x12 label edit -> shrink to 48x11 -> Enter -> label unchanged; mark preserved; Ctrl+D exits cleanly.
     let orig_labels: Vec<Option<String>> = repo
         .read_snapshot()
         .unwrap()
@@ -2039,20 +2046,20 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
         .map(|a| a.custom_label.clone())
         .collect();
     screen.clear();
-    pty.resize(60, 12);
-    let compact_60 = pty.wait_for_text(&mut screen, "Sel  #", 80);
-    assert!(compact_60.contains("1 marked"));
+    pty.resize(48, 12);
+    let compact_48 = pty.wait_for_text(&mut screen, "Sel  #", 80);
+    assert!(compact_48.contains("1 marked"));
     screen.clear();
     pty.send(b"lDraftLabel");
     pty.wait_for_text(&mut screen, "DraftLabel_", 60);
     screen.clear();
-    pty.resize(60, 11);
-    pty.wait_for_text(&mut screen, "Too small 60x11", 80);
+    pty.resize(48, 11);
+    pty.wait_for_text(&mut screen, "Too small 48x11", 80);
     pty.send(b"\r");
     screen.clear();
-    pty.resize(60, 12);
-    let restored_60 = pty.wait_for_text(&mut screen, "Sel  #", 80);
-    assert!(restored_60.contains("1 marked"));
+    pty.resize(48, 12);
+    let restored_48 = pty.wait_for_text(&mut screen, "Sel  #", 80);
+    assert!(restored_48.contains("1 marked"));
     let after_labels: Vec<Option<String>> = repo
         .read_snapshot()
         .unwrap()
@@ -2062,8 +2069,8 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
         .collect();
     assert_eq!(after_labels, orig_labels);
     screen.clear();
-    pty.resize(59, 12);
-    pty.wait_for_text(&mut screen, "Too small 59x12", 80);
+    pty.resize(47, 12);
+    pty.wait_for_text(&mut screen, "Too small 47x12", 80);
     screen.clear();
     pty.send(b"\x04");
     wait_exit_and_termios(&mut pty, &mut screen);
@@ -2072,7 +2079,7 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     let mut cmd2 = env.cli_cmd();
     cmd2.env("AGY_SWITCH_CLI_AGY_BIN", &fake_agy)
         .args(["--backend", "file", "tui"]);
-    let mut pty2 = PtyChild::spawn(cmd2, 60, 12, true);
+    let mut pty2 = PtyChild::spawn(cmd2, 48, 12, true);
     let mut screen2 = Vec::new();
     pty2.wait_for_text(&mut screen2, "Sel  #", 80);
     screen2.clear();
@@ -2086,10 +2093,10 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     }
     assert!(call_log.exists(), "refresh did not invoke fake agy");
     screen2.clear();
-    pty2.resize(59, 12);
-    pty2.wait_for_text(&mut screen2, "Too small 59x12", 80);
+    pty2.resize(47, 12);
+    pty2.wait_for_text(&mut screen2, "Too small 47x12", 80);
     screen2.clear();
-    pty2.resize(60, 12);
+    pty2.resize(48, 12);
     pty2.wait_for_text(&mut screen2, "Refreshing active quota", 80);
     screen2.clear();
     pty2.send(b"\x03");
