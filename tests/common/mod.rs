@@ -180,6 +180,8 @@ pub fn make_synthetic_account(
         ]),
         project_id: None,
         is_gcp_tos: true,
+        is_unified: false,
+        auth_method: None,
     };
     AccountRecord::new(id.into(), email.into(), tok, now)
 }
@@ -199,6 +201,8 @@ pub fn make_rich_sample_account(id: &str, email: &str, now: i64) -> AccountRecor
         ]),
         project_id: Some("proj-synth".into()),
         is_gcp_tos: true,
+        is_unified: false,
+        auth_method: None,
     };
     let mut rec = AccountRecord::new(id.into(), email.into(), token, now);
     rec.custom_label = Some("label-\x1b[31mANSI\x1b[0m".into());

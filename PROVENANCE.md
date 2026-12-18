@@ -27,7 +27,7 @@
 
 ---
 
-## 3. 模块映射与结构性修改台账（同步至 `v1.4.4`）
+## 3. 模块映射与结构性修改台账（同步至 `v1.5.0`）
 
 本表反映相对上游基线 `e5c8eaf5` 的当前模块对应关系与主要结构演进（`v1.4.0–v1.4.2` 进一步按比例防御口径拆除了超范围的同 UID 竞态防御、自定义只读 SQLite VFS 与 `comfy-table`，升级 `secret-service 6.0.0` / `zbus 6.6.0`，并将大型单文件按职责拆分为目录模块）。
 
@@ -50,7 +50,7 @@
 
 ## 4. 第三方依赖许可证与分发义务说明
 
-本项目本身遵循 [`CC-BY-NC-SA-4.0`](LICENSE)，源码编译最低要求 Rust `1.89.0`（MSRV）。截至 `v1.4.4`，`Cargo.lock` 共解析 `279` 个包（含根包 `agy-switch-cli` 与 `278` 个第三方 Rust crate），覆盖 `x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-gnu`、`aarch64-unknown-linux-musl` 四个目标及全部特性档，均通过 `cargo-deny 0.22.3`（`cargo deny check advisories bans licenses sources`）与 `cargo audit` 核验（详见 [`deny.toml`](deny.toml) 与 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：
+本项目本身遵循 [`CC-BY-NC-SA-4.0`](LICENSE)，源码编译最低要求 Rust `1.89.0`（MSRV）。截至 `v1.5.0`，`Cargo.lock` 共解析 `279` 个包（含根包 `agy-switch-cli` 与 `278` 个第三方 Rust crate），覆盖 `x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-gnu`、`aarch64-unknown-linux-musl` 四个目标及全部特性档，均通过 `cargo-deny 0.22.3`（`cargo deny check advisories bans licenses sources`）与 `cargo audit` 核验（详见 [`deny.toml`](deny.toml) 与 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：
 
 - **密码学与 TLS 组件**：
   - `ring 0.17.14`（`Apache-2.0 AND ISC`，包含源自 BoringSSL 与 Fiat-Crypto 的许可声明）

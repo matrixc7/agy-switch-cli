@@ -45,6 +45,8 @@ pub struct AccountViewDto {
     pub validation_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_client_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unified: bool,
     pub scopes_known: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub granted_scopes: Option<Vec<String>>,
@@ -77,6 +79,7 @@ impl AccountViewDto {
             disabled_code: rec.disabled_code,
             validation_blocked: rec.is_validation_blocked_at(now_unix),
             oauth_client_key: rec.token.oauth_client_key.clone(),
+            is_unified: rec.token.effective_is_unified(),
             scopes_known: rec.token.granted_scopes.is_some(),
             granted_scopes: rec.token.granted_scopes.clone(),
             last_used: rec.last_used,

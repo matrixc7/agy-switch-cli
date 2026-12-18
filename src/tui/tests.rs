@@ -31,6 +31,8 @@ fn mk_account(idx: usize) -> AccountRecord {
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now - 7200,
     );
@@ -369,7 +371,7 @@ fn supported_viewport_bounds_scrolling_height_and_unicode_truncation() {
         );
     }
 
-    // CompactBordered 60x16 renders a 4-column bordered table without Last Used and preserves borders.
+    // CompactBordered 60x16 renders a 5-column bordered table with compact 9-col Last Used (no `(dur)`).
     let (mut bs, mut bd) = (0, 0);
     let mut b_heights = HashSet::new();
     for cur in [0usize, 8, 17] {
@@ -383,8 +385,8 @@ fn supported_viewport_bounds_scrolling_height_and_unicode_truncation() {
         b_heights.insert(lines.len());
         assert!(lines.iter().any(|l| l.starts_with('┌') && l.ends_with('┐')));
         assert!(lines.iter().any(|l| l.starts_with('└') && l.ends_with('┘')));
-        assert!(frame.contains("Email") && frame.contains("State"));
-        assert!(!frame.contains("Last Used"));
+        assert!(frame.contains("Email") && frame.contains("Last Used") && frame.contains("State"));
+        assert!(!frame.contains("Last Used (dur)"));
         assert!(frame.contains(&format!("{}/18", cur + 1)));
     }
     assert_eq!(b_heights.len(), 1, "60x16 height must stay constant");
@@ -614,8 +616,12 @@ fn tui_delete_active_account_preserves_journal_on_partial_commit() {
                 uses_keyring: true,
                 uses_file: true,
                 keyring: Some(f.clone()),
+                keyring_mode: Some(crate::session::slotted::SlotMode::Legacy),
+                keyring_has_unified_residue: false,
                 keyring_all_collections_uniform: true,
                 file: f,
+                file_mode: crate::session::slotted::SlotMode::Legacy,
+                file_has_unified_residue: false,
             }
         }
         fn snapshot_replicas_before_write(
@@ -628,8 +634,10 @@ fn tui_delete_active_account_preserves_journal_on_partial_commit() {
                 uses_keyring: true,
                 uses_file: true,
                 keyring_bytes: fb.clone(),
+                keyring_mode: Some(crate::session::slotted::SlotMode::Legacy),
                 keyring_uniform: true,
                 file_bytes: fb,
+                file_mode: crate::session::slotted::SlotMode::Legacy,
             })
         }
         fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
@@ -795,4 +803,14 @@ fn export_confirm_wrapping_preserves_consecutive_spaces_in_long_paths() {
     assert_eq!(reconstruct(&f1.lines), single_sp);
     assert_eq!(reconstruct(&f2.lines), double_sp);
     assert!(!build_confirm_footer(&c2, 80, 24, 2).confirm_fully_shown);
+}
+
+#[test]
+fn compact_bordered_table_keeps_email_width_with_verify_blocked_state() {
+    let mut a = vec![mk_account(10000), mk_account(2), mk_account(3)];
+    (a[1].validation_blocked, a[2].disabled) = (true, true);
+    let (s, mk) = (SessionIdentity::Uninitialized, HashSet::new());
+    let f = TestRender::new(&a, &s, "file", &mk, 1000).render(&mut 0, &mut 0, 60, 16);
+    assert!(assert_bounds(&f, 60, 16).len() <= 16 && f.contains("user10000@example.com"));
+    assert!(f.contains("verify") && !f.contains("verify-blocked"));
 }

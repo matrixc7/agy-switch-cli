@@ -1,13 +1,12 @@
 use crate::error::{CliError, CliResult};
 use crate::paths::{HeadlessPaths, SlotKind};
-use crate::session::payload::{
-    bytes_sha256_hex, extract_session_token_from_bytes, parse_session_payload_bytes,
-    ExtractedSessionToken, ParsedSessionPayload,
-};
-use crate::store::fs_atomic::{
-    is_single_normal_filename, map_io_error, read_regular_file_opt_bounded, remove_file_durable,
-    write_atomic_durable, MAX_STORE_FILE_BYTES,
-};
+use crate::session::payload::bytes_sha256_hex;
+#[cfg(feature = "secret-service-backend")]
+use crate::session::payload::parse_session_payload_bytes;
+use crate::session::payload::ParsedSessionPayload;
+use crate::session::slotted::SlotMode;
+pub use crate::session::slotted::{read_local_active_session_token, FileSessionBackend};
+use crate::store::fs_atomic::is_single_normal_filename;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -48,8 +47,12 @@ pub struct BackendReplicaInspection {
     pub uses_keyring: bool,
     pub uses_file: bool,
     pub keyring: Option<SlotInspectState>,
+    pub keyring_mode: Option<SlotMode>,
+    pub keyring_has_unified_residue: bool,
     pub keyring_all_collections_uniform: bool,
     pub file: SlotInspectState,
+    pub file_mode: SlotMode,
+    pub file_has_unified_residue: bool,
 }
 
 impl BackendReplicaInspection {
@@ -65,6 +68,17 @@ impl BackendReplicaInspection {
         }
         &self.file
     }
+
+    pub fn effective_slot_mode(&self) -> SlotMode {
+        if self.uses_keyring {
+            if let Some(ref kr) = self.keyring {
+                if !self.uses_file || !kr.is_absent_clean() {
+                    return self.keyring_mode.unwrap_or(SlotMode::Legacy);
+                }
+            }
+        }
+        self.file_mode
+    }
 }
 
 /// Pre-switch replica byte snapshots held strictly in memory while `L1` is locked.
@@ -73,8 +87,10 @@ pub struct BackendPreWriteSnapshot {
     pub uses_keyring: bool,
     pub uses_file: bool,
     pub keyring_bytes: Option<Vec<u8>>,
+    pub keyring_mode: Option<SlotMode>,
     pub keyring_uniform: bool,
     pub file_bytes: Option<Vec<u8>>,
+    pub file_mode: SlotMode,
 }
 
 impl BackendPreWriteSnapshot {
@@ -91,6 +107,13 @@ impl BackendPreWriteSnapshot {
         self.uses_file
             .then_some(self.file_bytes.as_deref())
             .flatten()
+    }
+
+    pub fn effective_slot_mode(&self) -> SlotMode {
+        if self.uses_keyring && (!self.uses_file || self.keyring_bytes.is_some()) {
+            return self.keyring_mode.unwrap_or(SlotMode::Legacy);
+        }
+        self.file_mode
     }
 
     pub fn keyring_digest(&self) -> Option<String> {
@@ -123,8 +146,12 @@ pub trait CredentialBackend: Send + Sync {
             uses_keyring: self.uses_keyring(),
             uses_file: self.uses_file(),
             keyring: None,
+            keyring_mode: None,
+            keyring_has_unified_residue: false,
             keyring_all_collections_uniform: true,
             file: self.inspect_slot(paths),
+            file_mode: SlotMode::Legacy,
+            file_has_unified_residue: false,
         }
     }
     /// Capture pre-write snapshots of all replicas managed by this backend.
@@ -132,114 +159,34 @@ pub trait CredentialBackend: Send + Sync {
         &self,
         paths: &HeadlessPaths,
     ) -> CliResult<BackendPreWriteSnapshot>;
-    /// Atomically replace active slot payload (caller MUST hold `L1` `ActiveSlotLock`).
+    /// Atomically replace active slot payload in `Legacy` mode (caller MUST hold `L1`).
     fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()>;
-    /// Remove active slot file/items (caller MUST hold `L1` `ActiveSlotLock`).
+    /// Atomically replace active slot payload in explicit `SlotMode` (caller MUST hold `L1`).
+    fn write_slot_for_mode(
+        &self,
+        paths: &HeadlessPaths,
+        _mode: SlotMode,
+        payload: &str,
+    ) -> CliResult<()> {
+        self.write_slot(paths, payload)
+    }
+    /// Remove active slot file/items across both legacy and unified slots (caller MUST hold `L1`).
     fn remove_slot(&self, paths: &HeadlessPaths) -> CliResult<()>;
-    /// Read raw credential bytes from system keyring when applicable.
+    /// Read raw credential bytes from system keyring in legacy mode when applicable.
     fn read_raw_keyring_secret(&self) -> CliResult<Option<Vec<u8>>> {
         Ok(None)
+    }
+    /// Read raw credential bytes from the flag-gated keyring mode (`legacy` or `unified`).
+    fn read_raw_keyring_secret_for_mode(
+        &self,
+        _paths: &HeadlessPaths,
+    ) -> CliResult<Option<(SlotMode, Vec<u8>)>> {
+        self.read_raw_keyring_secret()
+            .map(|opt| opt.map(|b| (SlotMode::Legacy, b)))
     }
     /// Return a keyring-only view bound to the same local D-Bus socket when reconciling a `keyring` journal.
     fn keyring_only_view(&self) -> Option<Box<dyn CredentialBackend>> {
         None
-    }
-}
-
-/// Default headless file session backend (`antigravity-oauth-token` / `jetski-standalone-oauth-token`).
-#[derive(Debug, Clone, Default)]
-pub struct FileSessionBackend;
-
-impl FileSessionBackend {
-    pub(crate) fn ensure_slot_dir_initialized(paths: &HeadlessPaths) -> CliResult<()> {
-        let slot_label = paths.slot_kind.display_name();
-        match fs::symlink_metadata(&paths.active_slot_dir) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => Ok(()),
-            Ok(_) => Err(CliError::data(format!(
-                "The {slot_label} session directory '{}' must be a real directory, not a file or symlink.",
-                paths.active_slot_dir.display()
-            ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(CliError::env_not_ready(
-                crate::error::codes::AGY_UNINITIALIZED,
-                if paths.slot_kind.is_app() {
-                    format!(
-                        "No initialized Antigravity App session directory found at '{}'. Launch Antigravity App once to initialize its directory before switching accounts.",
-                        paths.active_slot_dir.display()
-                    )
-                } else {
-                    format!(
-                        "No initialized agy CLI session directory found at '{}'. Launch `agy` once to initialize its directory before switching accounts.",
-                        paths.active_slot_dir.display()
-                    )
-                },
-            )),
-            Err(e) => Err(map_io_error(
-                e,
-                &format!(
-                    "Cannot inspect {slot_label} session directory '{}'",
-                    paths.active_slot_dir.display()
-                ),
-            )),
-        }
-    }
-    pub fn read_initialized_slot_bytes(paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
-        Self::ensure_slot_dir_initialized(paths)?;
-        read_regular_file_opt_bounded(
-            &paths.active_slot_file,
-            MAX_STORE_FILE_BYTES,
-            "Active session file",
-        )
-    }
-}
-
-impl CredentialBackend for FileSessionBackend {
-    fn name(&self) -> &'static str {
-        "file"
-    }
-
-    fn uses_keyring(&self) -> bool {
-        false
-    }
-
-    fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
-        match Self::read_initialized_slot_bytes(paths) {
-            Ok(Some(bytes)) => match parse_session_payload_bytes(&bytes) {
-                Ok(parsed) => SlotInspectState::Present(parsed),
-                Err(reason) => SlotInspectState::Corrupt(reason),
-            },
-            Ok(None) => SlotInspectState::AbsentInInitializedDir,
-            Err(e) if e.is_code(crate::error::codes::AGY_UNINITIALIZED) => {
-                SlotInspectState::Uninitialized
-            }
-            Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {
-                SlotInspectState::Corrupt(e.message)
-            }
-            Err(e) => SlotInspectState::Unverified(e.message),
-        }
-    }
-
-    fn snapshot_replicas_before_write(
-        &self,
-        paths: &HeadlessPaths,
-    ) -> CliResult<BackendPreWriteSnapshot> {
-        Ok(BackendPreWriteSnapshot {
-            backend_name: self.name(),
-            uses_keyring: false,
-            uses_file: true,
-            keyring_bytes: None,
-            keyring_uniform: true,
-            file_bytes: Self::read_initialized_slot_bytes(paths)?,
-        })
-    }
-
-    fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
-        Self::ensure_slot_dir_initialized(paths)?;
-        write_atomic_durable(&paths.active_slot_file, payload.as_bytes())
-    }
-
-    fn remove_slot(&self, paths: &HeadlessPaths) -> CliResult<()> {
-        let _ = remove_file_durable(&paths.active_slot_file, "active session file")?;
-        Ok(())
     }
 }
 
@@ -475,59 +422,6 @@ pub fn resolve_credential_backend_for_slot(
     }
 }
 
-/// Read the local active credential payload following the active backend and slot boundary.
-pub fn read_local_active_session_token(
-    paths: &HeadlessPaths,
-    backend: &dyn CredentialBackend,
-) -> CliResult<(ExtractedSessionToken, &'static str)> {
-    if backend.uses_keyring() {
-        if let Some(bytes) = backend.read_raw_keyring_secret()? {
-            return Ok((
-                extract_session_token_from_bytes(&bytes, "Linux Secret Service keyring")?,
-                "secret_service_keyring",
-            ));
-        }
-        if !backend.uses_file() {
-            return Err(CliError::not_found(
-                "No Antigravity credential found in Linux Secret Service keyring. Sign in first, or use `--backend auto` / `--backend file` if your credential is stored in `~/.gemini/antigravity-cli/antigravity-oauth-token`.",
-            ));
-        }
-    }
-
-    let (source_desc, source_tag) = if paths.slot_kind.is_app() {
-        ("Local Antigravity App session file", "app_session_file")
-    } else {
-        ("Local agy session file", "agy_session_file")
-    };
-    if let Some(bytes) =
-        read_regular_file_opt_bounded(&paths.active_slot_file, MAX_STORE_FILE_BYTES, source_desc)?
-    {
-        return Ok((
-            extract_session_token_from_bytes(&bytes, source_desc)?,
-            source_tag,
-        ));
-    }
-
-    if !paths.slot_kind.is_app()
-        && !backend.uses_keyring()
-        && detect_dbus_session_socket_warning().is_some()
-    {
-        return Err(CliError::not_found(format!(
-            "No local agy credential file found at '{}'. Detected an active desktop D-Bus session: omit `--backend file` (or pass `--backend auto` / `--backend keyring`) so `--from-local` can read directly from the system keyring, or sign in via `agy-switch-cli auth login`.",
-            paths.active_slot_file.display()
-        )));
-    }
-    let kind_label = if paths.slot_kind.is_app() {
-        "Antigravity App"
-    } else {
-        "agy"
-    };
-    Err(CliError::not_found(format!(
-        "No local {kind_label} credential found at '{}'. Sign in first or add an account via `agy-switch-cli auth login`.",
-        paths.active_slot_file.display()
-    )))
-}
-
 #[cfg(feature = "secret-service-backend")]
 #[derive(Debug, Clone)]
 pub struct SecretServiceSessionBackend {
@@ -555,8 +449,11 @@ impl SecretServiceSessionBackend {
 mod keyring_impl {
     use super::*;
     use crate::session::process::current_euid;
+    use crate::session::slotted::{
+        inspect_file_slotted_state, read_file_slotted_bytes, remove_file_slotted_all,
+        remove_unified_flag, resolve_keyring_flag_mode, write_file_slotted, write_unified_flag,
+    };
     use secret_service::{Collection, EncryptionType, SecretService};
-    use std::collections::HashMap;
     use std::future::Future;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -564,10 +461,6 @@ mod keyring_impl {
     const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
     const AUTO_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
     const SECRET_SERVICE_BUS_NAME: &str = "org.freedesktop.secrets";
-
-    fn keyring_attributes() -> HashMap<&'static str, &'static str> {
-        HashMap::from([("service", "gemini"), ("username", "antigravity")])
-    }
 
     fn unavail(msg: &str) -> CliError {
         CliError::env_not_ready("secret_service_unavailable", msg)
@@ -828,11 +721,12 @@ mod keyring_impl {
 
     async fn read_collection(
         col: &Collection<'_>,
+        mode: SlotMode,
         fail_closed: bool,
     ) -> CliResult<Option<Vec<u8>>> {
         ensure_unlocked(col, fail_closed).await?;
         let items = col
-            .search_items(keyring_attributes())
+            .search_items(mode.keyring_attributes())
             .await
             .map_err(|e| describe_ss_err(&e))?;
         if items.len() > 1 {
@@ -857,15 +751,17 @@ mod keyring_impl {
 
     fn read_all_keyring_summary(
         socket: Option<PathBuf>,
+        mode: SlotMode,
         fail_closed: bool,
-    ) -> CliResult<(Option<Vec<u8>>, bool, bool)> {
+        check_unified_residue: bool,
+    ) -> CliResult<(Option<Vec<u8>>, bool, bool, bool)> {
         run_dbus(KEYRING_TIMEOUT, false, async move {
             let svc = connect_secret_service(socket.as_deref(), KEYRING_TIMEOUT).await?;
             let cols = open_collections(&svc).await?;
             let mut found: Option<Vec<u8>> = None;
-            let (mut saw_none, mut saw_conflict) = (false, false);
+            let (mut saw_none, mut saw_conflict, mut has_residue) = (false, false, false);
             for c in &cols {
-                match read_collection(c, fail_closed).await? {
+                match read_collection(c, mode, fail_closed).await? {
                     Some(sec) => match found.as_deref() {
                         Some(prev) if prev != sec.as_slice() => saw_conflict = true,
                         None => found = Some(sec),
@@ -873,42 +769,83 @@ mod keyring_impl {
                     },
                     None => saw_none = true,
                 }
+                if check_unified_residue && mode == SlotMode::Legacy {
+                    let unified_items = c
+                        .search_items(SlotMode::Unified.keyring_attributes())
+                        .await
+                        .map_err(|e| describe_ss_err(&e))?;
+                    if !unified_items.is_empty() {
+                        has_residue = true;
+                    }
+                }
             }
             let uniform = !saw_conflict && (found.is_none() || !saw_none);
-            Ok((found, saw_conflict, uniform))
+            Ok((found, saw_conflict, uniform, has_residue))
         })
     }
 
     fn read_keyring_unconflicted(
         socket: Option<PathBuf>,
+        mode: SlotMode,
         fail_closed: bool,
         conflict_msg: &str,
     ) -> CliResult<(Option<Vec<u8>>, bool)> {
-        let (found, saw_conflict, uniform) = read_all_keyring_summary(socket, fail_closed)?;
+        let (found, saw_conflict, uniform, _) =
+            read_all_keyring_summary(socket, mode, fail_closed, false)?;
         if saw_conflict {
             return Err(CliError::data(conflict_msg));
         }
         Ok((found, uniform))
     }
 
-    fn inspect_keyring_readonly(socket: Option<PathBuf>) -> (SlotInspectState, bool) {
-        match read_all_keyring_summary(socket, true) {
-            Ok((_, true, _)) => (
+    fn inspect_keyring_readonly(
+        socket: Option<PathBuf>,
+        paths: &HeadlessPaths,
+    ) -> (SlotMode, SlotInspectState, bool, bool) {
+        let mode = match resolve_keyring_flag_mode(paths) {
+            Ok(m) => m,
+            Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {
+                return (
+                    SlotMode::Legacy,
+                    SlotInspectState::Corrupt(e.message),
+                    false,
+                    false,
+                );
+            }
+            Err(e) => {
+                return (
+                    SlotMode::Legacy,
+                    SlotInspectState::Unverified(e.message),
+                    false,
+                    false,
+                );
+            }
+        };
+        match read_all_keyring_summary(socket, mode, true, true) {
+            Ok((_, true, _, residue)) => (
+                mode,
                 SlotInspectState::Corrupt(
                     "Conflicting Antigravity credentials exist across Linux keyring collections."
                         .into(),
                 ),
                 false,
+                residue,
             ),
-            Ok((Some(bytes), false, uniform)) => match parse_session_payload_bytes(&bytes) {
-                Ok(parsed) => (SlotInspectState::Present(parsed), uniform),
-                Err(reason) => (SlotInspectState::Corrupt(reason), false),
+            Ok((Some(bytes), false, uniform, residue)) => match parse_session_payload_bytes(&bytes)
+            {
+                Ok(parsed) => (mode, SlotInspectState::Present(parsed), uniform, residue),
+                Err(reason) => (mode, SlotInspectState::Corrupt(reason), false, residue),
             },
-            Ok((None, false, _)) => (SlotInspectState::AbsentInInitializedDir, true),
+            Ok((None, false, _, residue)) => (
+                mode,
+                SlotInspectState::AbsentInInitializedDir,
+                true,
+                residue,
+            ),
             Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {
-                (SlotInspectState::Corrupt(e.message), false)
+                (mode, SlotInspectState::Corrupt(e.message), false, false)
             }
-            Err(e) => (SlotInspectState::Unverified(e.message), false),
+            Err(e) => (mode, SlotInspectState::Unverified(e.message), false, false),
         }
     }
 
@@ -927,8 +864,34 @@ mod keyring_impl {
         }
     }
 
+    async fn delete_keyring_mode_items(
+        cols: &[Collection<'_>],
+        mode: SlotMode,
+        mutated: &mut bool,
+        op_label: &str,
+    ) -> CliResult<()> {
+        for c in cols {
+            let items = c
+                .search_items(mode.keyring_attributes())
+                .await
+                .map_err(|e| map_mut_err(&e, *mutated, op_label))?;
+            for item in items {
+                item.delete()
+                    .await
+                    .map_err(|e| map_mut_err(&e, *mutated, op_label))?;
+                *mutated = true;
+            }
+        }
+        Ok(())
+    }
+
     impl SecretServiceSessionBackend {
-        fn mutate_slot(&self, paths: &HeadlessPaths, payload: Option<String>) -> CliResult<()> {
+        fn mutate_slot(
+            &self,
+            paths: &HeadlessPaths,
+            mode: SlotMode,
+            payload: Option<String>,
+        ) -> CliResult<()> {
             let (include_file, fail_closed) = (self.include_file, self.fail_closed_when_locked);
             let op_label = if payload.is_some() {
                 "write"
@@ -946,11 +909,25 @@ mod keyring_impl {
                     ensure_unlocked(c, fail_closed).await?;
                 }
                 let mut mutated = false;
-                for c in &cols {
-                    if let Some(body) = payload.as_deref() {
+                let kr_flag = paths_owned.keyring_unified_flag_file();
+                let wrap_partial = |err: CliError, did_mutate: bool| {
+                    if did_mutate {
+                        CliError::partial_commit(
+                            "recovery_incomplete",
+                            format!(
+                                "{} Keyring was updated before slot {op_label} finished; switch journal preserved.",
+                                err.message
+                            ),
+                        )
+                    } else {
+                        err
+                    }
+                };
+                if let Some(body) = payload.as_deref() {
+                    for c in &cols {
                         c.create_item(
-                            "Password for 'antigravity' on 'gemini'",
-                            keyring_attributes(),
+                            mode.keyring_label(),
+                            mode.keyring_attributes(),
                             body.as_bytes(),
                             true,
                             "text/plain",
@@ -958,36 +935,32 @@ mod keyring_impl {
                         .await
                         .map_err(|e| map_mut_err(&e, mutated, op_label))?;
                         mutated = true;
-                    } else {
-                        let items = c
-                            .search_items(keyring_attributes())
-                            .await
-                            .map_err(|e| map_mut_err(&e, mutated, op_label))?;
-                        for item in items {
-                            item.delete()
-                                .await
-                                .map_err(|e| map_mut_err(&e, mutated, op_label))?;
-                            mutated = true;
-                        }
                     }
+                    match mode {
+                        SlotMode::Unified => write_unified_flag(&kr_flag),
+                        SlotMode::Legacy => remove_unified_flag(&kr_flag).map(|_| ()),
+                    }
+                    .map_err(|e| wrap_partial(e, mutated))?;
+                    if mode == SlotMode::Legacy {
+                        delete_keyring_mode_items(&cols, SlotMode::Unified, &mut mutated, op_label)
+                            .await?;
+                    }
+                } else {
+                    if remove_unified_flag(&kr_flag).map_err(|e| wrap_partial(e, mutated))? {
+                        mutated = true;
+                    }
+                    delete_keyring_mode_items(&cols, SlotMode::Unified, &mut mutated, op_label)
+                        .await?;
+                    delete_keyring_mode_items(&cols, SlotMode::Legacy, &mut mutated, op_label)
+                        .await?;
                 }
                 if include_file {
                     let file_res = match payload.as_deref() {
-                        Some(body) => FileSessionBackend.write_slot(&paths_owned, body),
-                        None => FileSessionBackend.remove_slot(&paths_owned),
+                        Some(body) => write_file_slotted(&paths_owned, mode, body),
+                        None => remove_file_slotted_all(&paths_owned),
                     };
                     if let Err(file_err) = file_res {
-                        return Err(if mutated {
-                            CliError::partial_commit(
-                                "recovery_incomplete",
-                                format!(
-                                    "{} Keyring was updated before local file {op_label} failed; switch journal preserved.",
-                                    file_err.message
-                                ),
-                            )
-                        } else {
-                            file_err
-                        });
+                        return Err(wrap_partial(file_err, mutated));
                     }
                 }
                 Ok(())
@@ -1013,7 +986,7 @@ mod keyring_impl {
         }
 
         fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
-            let (kr, _) = inspect_keyring_readonly(self.socket_path.clone());
+            let (_, kr, _, _) = inspect_keyring_readonly(self.socket_path.clone(), paths);
             if self.include_file && kr.is_absent_clean() {
                 FileSessionBackend.inspect_slot(paths)
             } else {
@@ -1022,19 +995,28 @@ mod keyring_impl {
         }
 
         fn inspect_replicas(&self, paths: &HeadlessPaths) -> BackendReplicaInspection {
-            let (kr, uniform) = inspect_keyring_readonly(self.socket_path.clone());
-            let file = if self.include_file {
-                FileSessionBackend.inspect_slot(paths)
+            let (kr_mode, kr, uniform, kr_residue) =
+                inspect_keyring_readonly(self.socket_path.clone(), paths);
+            let (file_mode, file, file_residue) = if self.include_file {
+                inspect_file_slotted_state(paths)
             } else {
-                SlotInspectState::AbsentInInitializedDir
+                (
+                    SlotMode::Legacy,
+                    SlotInspectState::AbsentInInitializedDir,
+                    false,
+                )
             };
             BackendReplicaInspection {
                 backend_name: self.name(),
                 uses_keyring: true,
                 uses_file: self.include_file,
                 keyring: Some(kr),
+                keyring_mode: Some(kr_mode),
+                keyring_has_unified_residue: kr_residue,
                 keyring_all_collections_uniform: uniform,
                 file,
+                file_mode,
+                file_has_unified_residue: file_residue,
             }
         }
 
@@ -1042,13 +1024,15 @@ mod keyring_impl {
             &self,
             paths: &HeadlessPaths,
         ) -> CliResult<BackendPreWriteSnapshot> {
-            let file_bytes = if self.include_file {
-                FileSessionBackend::read_initialized_slot_bytes(paths)?
+            let (file_mode, file_bytes) = if self.include_file {
+                read_file_slotted_bytes(paths)?
             } else {
-                None
+                (SlotMode::Legacy, None)
             };
+            let kr_mode = resolve_keyring_flag_mode(paths)?;
             let (keyring_bytes, keyring_uniform) = read_keyring_unconflicted(
                 self.socket_path.clone(),
+                kr_mode,
                 self.fail_closed_when_locked,
                 "Conflicting Antigravity credentials exist across Linux keyring collections; resolve duplicate entries before switching.",
             )?;
@@ -1057,26 +1041,52 @@ mod keyring_impl {
                 uses_keyring: true,
                 uses_file: self.include_file,
                 keyring_bytes,
+                keyring_mode: Some(kr_mode),
                 keyring_uniform,
                 file_bytes,
+                file_mode,
             })
         }
 
         fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
-            self.mutate_slot(paths, Some(payload.to_string()))
+            self.mutate_slot(paths, SlotMode::Legacy, Some(payload.to_string()))
+        }
+
+        fn write_slot_for_mode(
+            &self,
+            paths: &HeadlessPaths,
+            mode: SlotMode,
+            payload: &str,
+        ) -> CliResult<()> {
+            self.mutate_slot(paths, mode, Some(payload.to_string()))
         }
 
         fn remove_slot(&self, paths: &HeadlessPaths) -> CliResult<()> {
-            self.mutate_slot(paths, None)
+            self.mutate_slot(paths, SlotMode::Legacy, None)
         }
 
         fn read_raw_keyring_secret(&self) -> CliResult<Option<Vec<u8>>> {
             read_keyring_unconflicted(
                 self.socket_path.clone(),
+                SlotMode::Legacy,
                 self.fail_closed_when_locked,
                 "Conflicting Antigravity credentials exist across Linux keyring collections.",
             )
             .map(|(found, _)| found)
+        }
+
+        fn read_raw_keyring_secret_for_mode(
+            &self,
+            paths: &HeadlessPaths,
+        ) -> CliResult<Option<(SlotMode, Vec<u8>)>> {
+            let kr_mode = resolve_keyring_flag_mode(paths)?;
+            read_keyring_unconflicted(
+                self.socket_path.clone(),
+                kr_mode,
+                self.fail_closed_when_locked,
+                "Conflicting Antigravity credentials exist across Linux keyring collections.",
+            )
+            .map(|(found, _)| found.map(|b| (kr_mode, b)))
         }
 
         fn keyring_only_view(&self) -> Option<Box<dyn CredentialBackend>> {
@@ -1197,6 +1207,7 @@ mod tests {
                 expiry: None,
                 auth_method: None,
                 email_hint: None,
+                is_unified: false,
             })
         };
         let mk = |name, kr_on, file_on, kr, file| BackendReplicaInspection {
@@ -1204,8 +1215,12 @@ mod tests {
             uses_keyring: kr_on,
             uses_file: file_on,
             keyring: kr,
+            keyring_mode: kr_on.then_some(SlotMode::Legacy),
+            keyring_has_unified_residue: false,
             keyring_all_collections_uniform: true,
             file,
+            file_mode: SlotMode::Legacy,
+            file_has_unified_residue: false,
         };
         assert_eq!(
             mk("file", false, true, None, sample("f"))

@@ -71,18 +71,20 @@ pub fn build_authorization_session(
         client.request_scopes.join(" ")
     };
 
-    let params = [
+    let mut params = vec![
         ("client_id", client.client_id.as_str()),
         ("redirect_uri", redirect_uri.as_str()),
         ("response_type", "code"),
         ("scope", scopes.as_str()),
         ("access_type", "offline"),
         ("prompt", "consent"),
-        ("include_granted_scopes", "true"),
-        ("state", state.as_str()),
-        ("code_challenge", code_challenge.as_str()),
-        ("code_challenge_method", "S256"),
     ];
+    if !client.is_unified {
+        params.push(("include_granted_scopes", "true"));
+    }
+    params.push(("state", state.as_str()));
+    params.push(("code_challenge", code_challenge.as_str()));
+    params.push(("code_challenge_method", "S256"));
 
     let auth_url = Url::parse_with_params(auth_base_url, &params)
         .map_err(|e| CliError::data(format!("Failed to build OAuth authorization URL: {e}")))?
@@ -359,6 +361,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: "csec".into(),
             is_builtin: false,
+            is_unified: false,
             request_scopes: crate::oauth::registry::default_request_scopes(),
             required_scopes: crate::oauth::registry::default_required_scopes(),
         };

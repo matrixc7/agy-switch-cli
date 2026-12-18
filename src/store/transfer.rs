@@ -171,6 +171,8 @@ pub fn import_transfer_bundle_file(
             granted_scopes: None,
             project_id: non_empty_opt(item.project_id),
             is_gcp_tos: item.is_gcp_tos,
+            is_unified: item.is_unified,
+            auth_method: non_empty_opt(item.auth_method),
         };
         let mut record = AccountRecord::new(id, email.clone(), token, now_unix);
         record.name = non_empty_opt(item.name);
@@ -377,6 +379,8 @@ pub fn import_from_legacy_dir(
                 granted_scopes: None,
                 project_id: non_empty_opt(leg.token.project_id),
                 is_gcp_tos: leg.token.is_gcp_tos,
+                is_unified: false,
+                auth_method: None,
             },
             previous_refresh_token_digests: Vec::new(),
             quota: leg.quota,
@@ -504,6 +508,8 @@ pub fn export_transfer_bundle_file(
                 is_gcp_tos: acc.token.is_gcp_tos,
                 project_id: acc.token.project_id.clone(),
                 custom_label: acc.custom_label.clone(),
+                is_unified: acc.token.effective_is_unified(),
+                auth_method: acc.token.auth_method.clone(),
             })
             .collect(),
     };

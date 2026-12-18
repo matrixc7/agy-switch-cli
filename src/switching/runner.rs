@@ -9,6 +9,7 @@ use crate::session::backend::{
 use crate::session::journal::reconcile_pending_journal_for_slot_consumer;
 use crate::session::payload::{bytes_sha256_hex, serialize_session_payload_for_account};
 use crate::session::process::{observe_runtime_state, remove_process_lease, write_process_lease};
+use crate::session::slotted::SlotMode;
 use crate::store::repository::{StoreRepository, StoreSnapshot};
 use crate::switching::executor::{
     enforce_required_scopes, execute_switch, validate_target_usable, SwitchOptions,
@@ -102,8 +103,11 @@ pub async fn run_managed_agy(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if explicit_file_backend && should_isolate_child_dbus_for_explicit_file_backend() {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+    if explicit_file_backend {
+        cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        if should_isolate_child_dbus_for_explicit_file_backend() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+        }
     }
     let mut child = cmd.spawn().map_err(|e| {
         CliError::io(
@@ -219,13 +223,19 @@ fn is_slot_synced(
     if snapshot.index.selected_account_id.as_deref() != Some(target.id.as_str()) {
         return false;
     }
+    let target_mode = SlotMode::from_is_unified(target.token.effective_is_unified());
     let Ok(expected) = serialize_session_payload_for_account(target) else {
         return false;
     };
     let digest = bytes_sha256_hex(expected.as_bytes());
-    let file_ok = !replicas.uses_file || replicas.file.raw_digest() == Some(digest.as_str());
+    let file_ok = !replicas.uses_file
+        || (replicas.file_mode == target_mode
+            && (target_mode != SlotMode::Legacy || !replicas.file_has_unified_residue)
+            && replicas.file.raw_digest() == Some(digest.as_str()));
     let kr_ok = !replicas.uses_keyring
         || (replicas.keyring_all_collections_uniform
+            && replicas.keyring_mode == Some(target_mode)
+            && (target_mode != SlotMode::Legacy || !replicas.keyring_has_unified_residue)
             && replicas
                 .keyring
                 .as_ref()

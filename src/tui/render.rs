@@ -72,7 +72,27 @@ pub(super) fn format_last_used_cell(
     is_active: bool,
     now_unix: i64,
 ) -> String {
+    format_last_used_cell_with_mode(acc, is_active, now_unix, true)
+}
+
+pub(super) fn format_last_used_cell_compact(
+    acc: &crate::domain::account::AccountRecord,
+    is_active: bool,
+    now_unix: i64,
+) -> String {
+    format_last_used_cell_with_mode(acc, is_active, now_unix, false)
+}
+
+fn format_last_used_cell_with_mode(
+    acc: &crate::domain::account::AccountRecord,
+    is_active: bool,
+    now_unix: i64,
+    include_duration: bool,
+) -> String {
     if is_active {
+        if !include_duration {
+            return "active".into();
+        }
         return match acc.last_switched_in_at {
             Some(in_at) if in_at > 0 && now_unix >= in_at => {
                 format!("active ({})", format_compact_duration(now_unix - in_at))
@@ -87,7 +107,7 @@ pub(super) fn format_last_used_cell(
         }
         let age = now_unix.saturating_sub(out_at);
         let age_str = format_last_used_age(out_at, now_unix);
-        if (0..=MAX_DORMANT_DUR_AGE_SECS).contains(&age) {
+        if include_duration && (0..=MAX_DORMANT_DUR_AGE_SECS).contains(&age) {
             if let Some(in_at) = acc.last_switched_in_at.filter(|&ts| ts > 0 && out_at >= ts) {
                 let dur = out_at.saturating_sub(in_at);
                 if dur <= MAX_DORMANT_SESSION_DUR_SECS {

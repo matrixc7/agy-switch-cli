@@ -384,6 +384,7 @@ async fn run_official_cli_usage_subprocess(
 
     proxy_directive.apply_to_tokio_command(&mut cmd);
     if explicit_file_backend {
+        cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
         cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
     }
 
@@ -506,13 +507,17 @@ pub fn resolve_active_official_slot_account_id(
             SessionIdentity::DriftedExternal { .. } => CliError::not_found(
                 "Active official `agy` slot holds an account not saved in this store. Run `agy-switch-cli accounts add --from-local` or `agy-switch-cli switch <ID|EMAIL>` first.",
             ),
-            SessionIdentity::Uninitialized => CliError::env_not_ready(
-                crate::error::codes::AGY_UNINITIALIZED,
-                format!(
-                    "No active `agy` credential found at '{}'. Sign in with `agy` or switch to a saved account first.",
-                    paths.active_slot_file.display()
-                ),
-            ),
+            SessionIdentity::Uninitialized => {
+                let effective_path =
+                    paths.slot_file_for_mode(backend.inspect_replicas(paths).effective_slot_mode());
+                CliError::env_not_ready(
+                    crate::error::codes::AGY_UNINITIALIZED,
+                    format!(
+                        "No active `agy` credential found at '{}'. Sign in with `agy` or switch to a saved account first.",
+                        effective_path.display()
+                    ),
+                )
+            }
             SessionIdentity::Corrupt { detail } => CliError::data(format!(
                 "Active official `agy` credential slot is corrupt: {detail}"
             )),
@@ -773,6 +778,8 @@ mod tests {
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         };
         let mut acc1 = AccountRecord::new(
             "acc-0001".into(),

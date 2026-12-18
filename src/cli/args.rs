@@ -154,6 +154,8 @@ pub enum AccountsCommand {
         #[arg(value_name = "ID|EMAIL")]
         selector: String,
     },
+    /// Set or clear an account's custom label
+    Label(AccountsLabelArgs),
     /// Delete an account from the local store
     Delete(AccountsDeleteArgs),
 }
@@ -238,6 +240,21 @@ pub struct AccountsExportArgs {
     /// Overwrite `--output` if it already exists
     #[arg(long)]
     pub overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AccountsLabelArgs {
+    /// Account ID or case-insensitive Email
+    #[arg(value_name = "ID|EMAIL")]
+    pub selector: String,
+
+    /// New custom label text (conflicts with `--clear`)
+    #[arg(value_name = "TEXT", conflicts_with = "clear")]
+    pub label: Option<String>,
+
+    /// Clear the account's custom label
+    #[arg(long, conflicts_with = "label")]
+    pub clear: bool,
 }
 
 #[derive(Debug, Args)]

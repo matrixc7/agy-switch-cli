@@ -78,11 +78,11 @@ flowchart TD
 | `session/backend.rs` / `payload.rs` | 官方凭据 JSON 序列化与提取（兼容 `agy 1.5+` 紧凑 `id_token_email` 与 Antigravity App 2.x `jetski-standalone-oauth-token` 的 `token.expires_in` + 43 位随机 Base64URL `writer_id`、空 `access_token` 传输包离线切槽）、`auto` 只读 `ListNames` 防唤醒零解锁探测、单一超时收敛（只读返 `8`、写删返 `7`）、`SO_PEERCRED` 同 UID 校验（经 `/proc/self` 读取，零 `unsafe`）、空壳 WSL2 D-Bus 告警消误报与 `file` / `dual` / `keyring` 后端边界 |
 | `session/journal.rs` / `process.rs` | 按槽分文件单阶段崩溃恢复日志（`switch_journal.json` / `switch_journal_app.json`）与故障关闭对账机、`/proc` 根目录不可读返 `Unverified` / 单 PID 不可读跳过扫描（覆盖 `cli` 槽位 `agy` 与 `app` 槽位 `.antigravity-server/.../language_server` hub 后端）与轻量双因子（`pid + starttime`）进程租约（普通 `0600` 写入、损坏跳过） |
 | `transport/client.rs` / `proxy.rs` / `user_agent.rs` | 基于单一 `reqwest` + `rustls` 客户端的 HTTP 传输抽象（标准 OAuth 请求不附加自定义 `User-Agent`）、系统代理环境变量自动规范化与异常项容错隔离（支持 `socks5h`/`socks`、裸 `host:port` 与精确 `url::Host` 本地回环直连分流）、官方 `agy` 可执行路径解析（WSL2 自动跳过 `/mnt/<盘符>/` DrvFs 包装路径）及隔离临时目录下的本机 `agy` / 桌面端 `app.asar` 与 WSL2 `language_server` 版本只读探测 |
-| `oauth/registry.rs` / `flow.rs` / `refresh.rs` | 内置与自定义 OAuth 客户端注册表、PKCE（`S256`）授权流、单用户 `exchange -> L3 0600 pending/<uuid>.json -> userinfo -> L3 upsert 并清理 pending` 闭环（未落盘返退出码 `7`；`--resume` 按 `(created_at, id)` 升序后写胜出） |
-| `quota/official_cli.rs` | 官方 CLI 委托查额适配器：仅对当前官方活跃槽位按需执行 `agy -p "/usage" --output-format json < /dev/null`（`Stdio::null()`、512 KiB 有界输出、`kill_on_drop` + 30 秒超时 `child.kill()`、未认证交互登录提示即时中止与显式 `--backend file` D-Bus 隔离），同步回采最新令牌并自动维护 `validation_blocked` 状态 |
-| `switching/executor.rs` / `runner.rs` | 纯本地离线切槽执行器（`L1` 锁内单路径有效槽位切出前回采、单阶段日志写入、事务性 `--clear-active-slot` 删号与 `L3` 切出/切入时间戳记账），以及纯本地离线 `run -- agy` 受管包装启动器（仅转发 `SIGTERM`、显式 `file` 后端自动隔离 D-Bus） |
-| `stats/{mod,aggregate,extra_dirs,render,sqlite,wire,watch}.rs` | 纯离线零写入的混合只读 SQLite 会话库扫描器（`--source all\|cli\|app` 及可选 `stats.extra_dirs` / `--extra-dir`；无伴生文件直开 `immutable=1`，活跃库私有 `0700` 副本复制后即时核对源指纹，零 `unsafe`）、按回合 UUID 与请求 ID 分组配对、单轨有效归档优先去重、逐片段 Protobuf 帧校验、支持 `provider/model` 与 `·` 的反秘密/路径模型名过滤、自然日与 `--recent <N>` 有界最小堆（`O(500)`）聚合与 `< 80` 列删列缩减渲染，以及独立 `>= 60×16` 的 `--watch [SECS]` 实时终端看板 |
-| `cli/*` / `tui/*` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及拆分为 `mod/state/input/actions/render/compact/prompt/table/detail/tests` 的 SSH 交互式终端看板：支持四档尺寸分流（`< 48×12` 过小提示并丢弃业务按键、`48×12`～`< 60×16` 无框紧凑、`60×16`～`< 80×20` 4 列带框紧凑与带框详情、`>= 80×20` 5 列标准带框）、零/未知尺寸不回退示意值、独立多行确认区及缩放/目标漂移自动失效，以及独立 `>= 80×24` 明文导出确认门槛 |
+| `oauth/registry.rs` / `unified.rs` / `flow.rs` / `refresh.rs` | 内置双 OAuth 客户端（默认 `antigravity_unified` 与旧版兼容 `antigravity_enterprise`）与自定义客户端注册表、Unified `flexible-api` 换码及按需缩权刷新辅助、PKCE（`S256`）授权流、单用户 `exchange -> L3 0600 pending/<uuid>.json -> userinfo -> L3 upsert 并清理 pending` 闭环（未落盘返退出码 `7`；`--resume` 按 `(created_at, id)` 升序后写胜出） |
+| `quota/official_cli.rs` | 官方 CLI 委托查额适配器：仅对当前官方活跃槽位按需执行 `agy -p "/usage" --output-format json < /dev/null`（`Stdio::null()`、512 KiB 有界输出、`kill_on_drop` + 30 秒超时 `child.kill()`、未认证交互登录提示即时中止与显式 `--backend file` `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` + D-Bus 隔离），同步回采最新令牌并自动维护 `validation_blocked` 状态 |
+| `switching/executor.rs` / `runner.rs` | 纯本地离线切槽执行器（`L1` 锁内单路径有效槽位切出前回采、双槽位模式切换与含 `prev_mode`/`target_mode` 的单阶段日志写入、事务性 `--clear-active-slot` 双槽清理与 `L3` 切出/切入时间戳记账），以及纯本地离线 `run -- agy` 受管包装启动器（仅转发 `SIGTERM`、显式 `file` 后端注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并按需隔离 D-Bus） |
+| `stats/{mod,aggregate,extra_dirs,render,sqlite,wire,watch}.rs` | 纯离线零写入的混合只读 SQLite 会话库扫描器（`--source all\|cli\|app` 及可选 `stats.extra_dirs` / `--extra-dir`；无伴生文件直开 `immutable=1`，活跃库私有 `0700` 副本复制后即时核对源指纹，零 `unsafe`）、按回合 UUID 与请求 ID 分组配对、单轨有效归档优先去重、逐片段 Protobuf 帧校验、支持 `provider/model` 与 `·` 的反秘密/路径模型名过滤、自然日与 `--recent <N>` 有界最小堆（`O(500)`）聚合与 `< 80` 列删列缩减渲染（`list` 8 列含 `TPS`），以及独立 `>= 60×16` 的 `--watch [SECS]` 实时终端看板 |
+| `cli/*` / `tui/*` | 规范化长选项参数定义（无短参数、无隐藏兼容别名、严格 `<ID\|EMAIL>` 选择器，含 `accounts label`）、单槽 `quota --refresh` 与 `refresh` 契约校验、只读 `status` 巡检、无回显私密令牌读取器、物理白名单 DTO 渲染器，以及拆分为 `mod/state/input/actions/render/compact/prompt/table/detail/tests` 的 SSH 交互式终端看板：支持四档尺寸分流（`< 48×12` 过小提示并丢弃业务按键、`48×12`～`< 60×16` 无框紧凑、`60×16`～`< 80×20` 5 列带框紧凑含 9 列 `Last Used` 与带框详情、`>= 80×20` 5 列标准带框）、零/未知尺寸不回退示意值、独立多行确认区及缩放/目标漂移自动失效，以及独立 `>= 80×24` 明文导出确认门槛 |
 
 ---
 
@@ -96,7 +96,7 @@ flowchart TD
 | :--- | :--- | :---: | :--- |
 | **1. 独立账号仓库域 (`data_dir`)** | `$XDG_DATA_HOME/agy-switch-cli`<br>（回退 `~/.local/share/agy-switch-cli`） | 目录 `0700`<br>文件 `0600` | 存放账号库、可选配置及所有内部事务状态与中下层文件锁 |
 | **2. 全局锁与缓存域 (`cache_dir`)** | `$XDG_CACHE_HOME/agy-switch-cli`<br>（回退 `~/.cache/agy-switch-cli`） | 目录 `0700`<br>文件 `0600` | 存放跨 `--data-dir` 共享互斥的顶层槽位锁 `locks/slot-<sha256>.lock` 与钥匙串锁 `locks/keyring.lock` |
-| **3. 官方凭据生效位 (`active_slot`)** | `cli`：`~/.gemini/antigravity-cli/antigravity-oauth-token`<br>`app`：`~/.gemini/jetski-standalone-oauth-token` | 文件 `0600` | 官方 `agy` CLI 或 Antigravity App 2.x 独立/WSL 后端实际消费的凭据文件。本工具不在 `~/.gemini/` 内创建 `.lock` 文件，且两槽位的 `L1` 锁按规范路径分别哈希隔离 |
+| **3. 官方凭据生效位 (`active_slot`)** | `cli`：`~/.gemini/antigravity-cli/antigravity-oauth-token`（legacy）与 `antigravity-oauth-token-unified`（unified，标志 `*-unified-session`）<br>`app`：`~/.gemini/jetski-standalone-oauth-token`（legacy）与 `jetski-standalone-oauth-token-unified`（unified，标志 `*-unified-session`）；钥匙串共享标志 `~/.gemini/antigravity-unified-session` | 文件 `0600` | 官方 `agy` CLI（含 1.6.0+ 双槽位）或 Antigravity App（含 44.9.1+ 双槽位）实际消费的凭据与标志文件。本工具不在 `~/.gemini/` 内创建 `.lock` 文件，且两槽位的 `L1` 锁按规范路径分别哈希隔离 |
 
 `data_dir` 内部文件布局如下（从旧版本升级残留的 `policy.json`、`state/daemon_state.json`、`state/auth_sequence.json`、`state/token_lineage/` 与 `state/pending_lineage/` 会被静默忽略，不会触发报错）：
 
@@ -122,23 +122,23 @@ flowchart TD
 - **叶子节点读取校验与有界读取**：读路径通过 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 拒绝叶子符号链接与非普通文件，并对单文件施加 8 MiB 读取上限（`MAX_STORE_FILE_BYTES`）防止异常超大文件耗尽内存；写/删路径依赖 POSIX `rename`、`link` 与 `unlink` 语义，不跟随目标末级符号链接且不覆写目录。
 - **双 `fsync` 原子替换与不覆盖创建**：受管状态更新先在同一父目录下创建 `0600` 临时文件（配 RAII 清理守卫），写入后调用 `sync_all()`，再经 POSIX 原子 `rename`（或安全 `hard_link` 不覆盖提交，遇到 `EOPNOTSUPP`/`ENOSYS` 回退 `OpenOptions::create_new`）落盘，最后对父目录执行 `fsync`。
 
-### 3.3 官方客户端双层凭据存储与事务性双写机制（`session/backend.rs`）
+### 3.3 官方客户端双层/双槽位凭据存储与事务性双写机制（`session/slotted.rs`、`session/backend.rs`）
 
-官方 `agy` CLI（及新版独立桌面端 Antigravity App）内部共用同一套双层凭据存储（`composite_token_storage.go`）与同一组 OAuth `client_id`，按以下固定优先级定位当前登录凭据：
+官方 `agy 1.6.0+` 与桌面端 Antigravity App `44.9.1+` 共用同一套双槽位与双层凭据存储（`slottedTokenStorage` + `compositeTokenStorage`），先按 0 字节 `0600` 标志文件决定激活 `unified` 或 `legacy` 槽位（无跨槽读回退），再按以下固定优先级定位凭据：
 
 - **第一优先级：Linux 桌面系统钥匙串（D-Bus Secret Service）**
-  - 当会话中存在已校验的本机 Unix D-Bus 套接字且运行着 GNOME Keyring 或 KDE Wallet（`org.freedesktop.secrets`）时，官方 `agy` 与桌面端 Antigravity App 均优先读写钥匙串 `login` / `default` 集合中属性为 `service="gemini", username="antigravity"`（显示名 `Password for 'antigravity' on 'gemini'`）的加密条目。
-  - 只要钥匙串已解锁且存在该条目，官方客户端在启动阶段直接采用钥匙串中的凭据，不再读取磁盘文件；即便手动清理磁盘上的旧凭据文件，官方客户端与本工具的钥匙串后端均能正常按第一优先级读取当前身份。
+  - 当会话中存在已校验的本机 Unix D-Bus 套接字且运行着 GNOME Keyring 或 KDE Wallet（`org.freedesktop.secrets`）时，依据共享标志文件 `~/.gemini/antigravity-unified-session` 是否存在，分别读写 `service="gemini"` 下 `username="antigravity-unified"`（unified）或 `username="antigravity"`（legacy）的加密条目。
+  - 只要钥匙串已解锁且存在对应条目，官方客户端在启动阶段直接采用钥匙串中的凭据，不再读取磁盘文件。
 - **第二优先级：磁盘凭据文件回退层**
-  - 当环境不存在桌面钥匙串（如纯无头 SSH 服务器、Docker 容器、无桌面 WSL2）、钥匙串中无对应条目，或显式指定 `file` 后端并通过可选的 `run` 自动将子进程 `DBUS_SESSION_BUS_ADDRESS` 定向至 `/dev/null` 时，`agy` CLI 回退读写 `~/.gemini/antigravity-cli/antigravity-oauth-token`（桌面端 Antigravity App 与 VS Code 中的 Antigravity 扩展插件则回退读写 `~/.gemini/jetski-standalone-oauth-token`；而常见的 `~/.gemini/oauth_creds.json` 并非官方 Antigravity App 或 `agy` CLI 读写的槽位）。
+  - 当环境不存在桌面钥匙串（如纯无头 SSH 服务器、Docker 容器、无桌面 WSL2）、钥匙串中无对应条目，或显式指定 `file` 后端并通过可选的 `run` / `quota --refresh` 自动为子进程注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（存在桌面 D-Bus 时同时隔离 `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null`）时，`agy` CLI 按 `<slot>-unified-session` 标志读写 `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` 或 `antigravity-oauth-token`（App 独立/WSL 模式读写 `~/.gemini/jetski-standalone-oauth-token-unified` 或 `jetski-standalone-oauth-token`；常见的 `~/.gemini/oauth_creds.json` 并非官方读写槽位）。
 - **统一全特性发行包与四种清晰后端模式（`auto` / `dual` / `file` / `keyring`）**
   - 默认编译特性统一为 `default = ["tui", "stats", "secret-service-backend"]`，使每个目标架构仅提供单一完整的预编译纯静态二进制（`x86_64` `musl` 约 `9.8 MiB`、`aarch64` `musl` 约 `8.8 MiB`，零外部 `.so` 共享库依赖），免去服务器版与桌面版的选包负担；从源码编译时仍可通过 `--no-default-features` 构建纯 Rust 最小无头核，或按需单独组合 `tui`、`stats`、`secret-service-backend` 特性。
   - 全局 `--backend`（以及 `AGY_SWITCH_CLI_BACKEND` 与 `config.json` `"backend"`）与 `--slot`（以及 `AGY_SWITCH_CLI_SLOT` 与 `config.json` `"slot"`）协同提供边界明确的运行模式：
     - `auto`（默认）：在 `app` 槽位下直接落入纯文件模式；在 `cli` 槽位下先校验本机真实 Unix 域套接字路径（拒绝 `tcp:`、`unixexec:`、抽象套接字、`/dev/null` 与非套接字叶子，并在连接后核对内核 `SO_PEERCRED` 对端 UID 与 `/proc/self` 有效 UID 一致），在 `1500ms` 墙钟上限内**先调用只读 D-Bus `ListNames` 核验 `org.freedesktop.secrets` 当前是否已在运行**（不触发 D-Bus 按需激活唤醒休眠的 `gnome-keyring`），确认已运行后再以只读不解锁方式探测持久化集合——检测到活跃桌面钥匙串时自动启用 `dual`，无活跃钥匙串（含空壳 WSL2 D-Bus）自动回退至 `file`；对于已运行但处于锁定态的钥匙串，只读诊断（`status` / `current`）保持零解锁并如实报告锁定态（退出码 `0`），而尝试导入或切槽写路径则维持零解锁故障关闭（退出码 `8 / keyring_locked`）。
     - 空壳 D-Bus 告警消误报：`status` 的 `D-Bus note` 探测对已校验的本机 D-Bus 会话套接字先以只读方式检查 `ListNames`，未检测到已运行服务时再查询 `ListActivatableNames`，仅当两者均明确确认不存在 `org.freedesktop.secrets`（如默认空壳 Ubuntu WSL2 `active=0, activatable=0`）或当前位于 `app` 槽位时静默消警；若总线查询本身不确定或失败，仍按保守原则保留提示。
-    - `dual`：显式执行钥匙串与本地 `~/.gemini/antigravity-cli/antigravity-oauth-token` 双写（仅适用 `cli` 槽位）。
-    - `file`：仅读写当前解析目标槽位文件（`cli` 或 `app`），全程不连接 D-Bus 系统钥匙串。
-    - `keyring`：仅读写 D-Bus Secret Service 系统钥匙串（仅适用 `cli` 槽位），不创建、修改、读取或要求本地文件存在。
+    - `dual`：显式执行系统钥匙串（`service="gemini"` 下 `antigravity-unified` / `antigravity`）与本地 `cli` 槽位文件（`~/.gemini/antigravity-cli/antigravity-oauth-token-unified` / `antigravity-oauth-token`）双写，并同步维护文件与钥匙串两处 0 字节 `0600` unified 标志及跨模式清理（仅适用 `cli` 槽位）。
+    - `file`：仅按 `<active_slot_file>-unified-session` 标志读写当前解析目标槽位文件（`cli` 或 `app`），全程不连接 D-Bus 系统钥匙串。
+    - `keyring`：仅读写 D-Bus Secret Service 系统钥匙串（仅适用 `cli` 槽位），不创建、修改、读取或要求磁盘明文凭据文件（`antigravity-oauth-token*`）存在，仅按模式同步维护 0 字节 `0600` 共享标志 `~/.gemini/antigravity-unified-session`。
   - 当通过 `--backend file`、`AGY_SWITCH_CLI_BACKEND=file` 或 `config.json` `"backend": "file"` **显式指定** `file` 后端且宿主存在桌面会话总线（`DBUS_SESSION_BUS_ADDRESS` 或 `$XDG_RUNTIME_DIR/bus`）时，可选包装器 `run` 会自动将拉起的 `agy` 子进程 `DBUS_SESSION_BUS_ADDRESS` 设为 `unix:path=/dev/null`；而默认 `--backend auto` 在无钥匙串服务器上回退至 `file` 时不会修改子进程的 `DBUS_SESSION_BUS_ADDRESS`，确保子进程内的 `systemctl --user` 不受影响。
   - 执行切号或清槽写入时，`SecretServiceSessionBackend` 在持有全局 `L1` 槽位锁与 `keyring.lock` 的前提下，采用单一超时收敛封装（只读操作超时返回退出码 `8`，写/删操作超时返回退出码 `7` 并保留日志）：写前先检查全部集合锁定状态（`auto` 遇锁即在零修改前返回 `8 / keyring_locked`）；若任一集合在首写前遇到确定性错误且所有副本仍匹配前置摘要则清理日志并如实报错，若已修改部分集合或遇到不确定传输异常/超时或 `dual` 本地文件写入失败，则立即按故障关闭返回退出码 `7` 并保留 `switch_journal.json`。
 

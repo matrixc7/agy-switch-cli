@@ -12,6 +12,7 @@ pub(super) async fn dispatch_accounts(
         AccountsCommand::Enable { .. } | AccountsCommand::Disable { .. } => {
             handle_accounts_toggle_disable(ctx, sub)
         }
+        AccountsCommand::Label(args) => handle_accounts_label(ctx, args),
         AccountsCommand::Delete(args) => handle_accounts_delete(ctx, args),
     }
 }
@@ -333,6 +334,78 @@ fn handle_accounts_toggle_disable(ctx: &CommandCtx<'_>, sub: &AccountsCommand) -
     Ok(ExitCode::Ok.as_i32())
 }
 
+fn label_looks_like_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | '[' | ']'))
+        .trim();
+    if crate::error::has_explicit_secret_marker(trimmed)
+        || crate::error::has_explicit_secret_marker(unwrapped)
+    {
+        return true;
+    }
+    trimmed
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | '{' | '}' | '[' | ']')
+        })
+        .filter(|frag| !frag.is_empty())
+        .any(|frag| {
+            crate::error::has_explicit_secret_marker(frag)
+                || (frag.len() >= 40
+                    && frag.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
+                    }))
+        })
+}
+
+fn handle_accounts_label(ctx: &CommandCtx<'_>, args: &AccountsLabelArgs) -> CliResult<i32> {
+    let (cli, repo, backend, now_unix) = (ctx.cli, ctx.repo, ctx.backend, ctx.now_unix);
+    let next_label = if args.clear {
+        None
+    } else if let Some(ref raw) = args.label {
+        if label_looks_like_secret(raw) {
+            return Err(CliError::usage(
+                "Refusing to store a label that looks like an OAuth token or secret (redacted).",
+            ));
+        }
+        let cleaned = crate::store::repository::normalize_custom_label(raw).ok_or_else(|| {
+            CliError::usage(
+                "Label text cannot be empty. Pass `--clear` to remove an existing label.",
+            )
+        })?;
+        Some(cleaned)
+    } else {
+        return Err(CliError::usage(
+            "Expected a label `<TEXT>` or `--clear` (e.g. `agy-switch-cli accounts label <ID|EMAIL> \"work\"` or `--clear`).",
+        ));
+    };
+
+    reconcile_pending_journal_before_write(repo, backend, now_unix)?;
+    let snap = repo.read_snapshot()?;
+    let target = snap.select(&args.selector)?;
+    let updated =
+        repo.with_write_lock(|tx| tx.set_account_custom_label(&target.id, next_label.as_deref()))?;
+    let is_sel = snap.index.selected_account_id.as_deref() == Some(updated.id.as_str());
+    let dto = AccountViewDto::from_record(&updated, is_sel);
+    if cli.json {
+        print_json(&serde_json::json!({ "account": dto }))?;
+    } else if let Some(ref lbl) = dto.custom_label {
+        println!(
+            "Updated label for {} ({}) to \"{}\".",
+            terminal_text(&dto.id),
+            terminal_text(&dto.email),
+            terminal_text(lbl)
+        );
+    } else {
+        println!(
+            "Cleared label for {} ({}).",
+            terminal_text(&dto.id),
+            terminal_text(&dto.email)
+        );
+    }
+    Ok(ExitCode::Ok.as_i32())
+}
+
 fn handle_accounts_delete(ctx: &CommandCtx<'_>, args: &AccountsDeleteArgs) -> CliResult<i32> {
     let (cli, repo, backend, now_unix) = (ctx.cli, ctx.repo, ctx.backend, ctx.now_unix);
     let (target, cleared_slot) = execute_account_delete(
@@ -463,13 +536,18 @@ pub(super) fn import_local_session_offline(
     })?;
     let explicit_bound_key = explicit_client_key
         .map(|key| {
-            Ok::<_, CliError>(
-                OAuthClientRegistry::load(repo.paths())?
-                    .select_for_login(Some(key))?
-                    .key,
-            )
+            let client = OAuthClientRegistry::load(repo.paths())?.select_for_login(Some(key))?;
+            crate::oauth::unified::validate_unified_token_client_compat(
+                extracted.is_unified,
+                &client,
+            )?;
+            Ok::<_, CliError>(client.key)
         })
         .transpose()?;
+    let default_unified_key = extracted
+        .is_unified
+        .then(|| crate::oauth::unified::UNIFIED_CLIENT_KEY.to_string());
+    let effective_bound_key = explicit_bound_key.clone().or(default_unified_key);
     let clean_label = custom_label.and_then(crate::store::repository::normalize_custom_label);
     let expiry_timestamp = extracted.expiry_unix.filter(|&ts| ts > 0).unwrap_or(1);
     let expires_in = if expiry_timestamp > now_unix {
@@ -485,14 +563,20 @@ pub(super) fn import_local_session_offline(
             None,
             &extracted.refresh_token,
             &email,
-            explicit_bound_key.as_deref(),
+            effective_bound_key.as_deref(),
         )? {
             let mut merged_token = crate::switching::executor::build_synced_token_record(
                 &extracted,
                 &existing.token,
                 now_unix,
             );
-            merged_token.oauth_client_key = explicit_bound_key.or(merged_token.oauth_client_key);
+            if let Some(ref key) = explicit_bound_key {
+                merged_token.oauth_client_key = Some(key.clone());
+            } else if merged_token.is_unified && merged_token.oauth_client_key.is_none() {
+                merged_token.oauth_client_key =
+                    Some(crate::oauth::unified::UNIFIED_CLIENT_KEY.to_string());
+            }
+            merged_token.is_unified = merged_token.effective_is_unified();
             merged_token.is_gcp_tos = true;
             let mut latest =
                 tx.merge_refreshed_token(&existing.id, merged_token, None, now_unix)?;
@@ -525,10 +609,12 @@ pub(super) fn import_local_session_offline(
             expiry_timestamp,
             token_type: "Bearer".into(),
             id_token: extracted.id_token,
-            oauth_client_key: explicit_bound_key,
+            oauth_client_key: effective_bound_key,
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: extracted.is_unified,
+            auth_method: extracted.auth_method,
         };
         let mut rec = AccountRecord::new(
             format!("acc-{}", Uuid::new_v4().simple()),

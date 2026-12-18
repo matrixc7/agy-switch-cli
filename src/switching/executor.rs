@@ -16,9 +16,8 @@ use crate::session::payload::{
     ExtractedSessionToken, ParsedSessionPayload,
 };
 use crate::session::process::observe_runtime_state;
-use crate::store::fs_atomic::{
-    cleanup_owned_orphan_temp_files, read_regular_file_opt_bounded, MAX_STORE_FILE_BYTES,
-};
+use crate::session::slotted::{read_local_active_session_token, SlotMode};
+use crate::store::fs_atomic::cleanup_owned_orphan_temp_files;
 use crate::store::locks::ActiveSlotLock;
 use crate::store::repository::{StoreRepository, StoreSnapshot};
 use serde::Serialize;
@@ -136,6 +135,7 @@ pub(crate) fn build_synced_token_record(
         )
     };
 
+    let cross_mode = rt_rotated && extracted.is_unified != existing.effective_is_unified();
     TokenRecord {
         access_token,
         refresh_token: new_rt.to_string(),
@@ -149,11 +149,29 @@ pub(crate) fn build_synced_token_record(
         id_token: extracted
             .id_token
             .clone()
-            .or_else(|| existing.id_token.clone()),
-        oauth_client_key: existing.oauth_client_key.clone(),
-        granted_scopes: existing.granted_scopes.clone(),
+            .or_else(|| (!cross_mode).then(|| existing.id_token.clone()).flatten()),
+        oauth_client_key: if cross_mode {
+            extracted
+                .is_unified
+                .then(|| crate::oauth::unified::UNIFIED_CLIENT_KEY.to_string())
+        } else {
+            existing.oauth_client_key.clone()
+        },
+        granted_scopes: (!cross_mode)
+            .then(|| existing.granted_scopes.clone())
+            .flatten(),
         project_id: existing.project_id.clone(),
         is_gcp_tos: existing.is_gcp_tos,
+        is_unified: if cross_mode {
+            extracted.is_unified
+        } else {
+            existing.is_unified || extracted.is_unified
+        },
+        auth_method: extracted.auth_method.clone().or_else(|| {
+            (!cross_mode)
+                .then(|| existing.auth_method.clone())
+                .flatten()
+        }),
     }
 }
 
@@ -245,12 +263,13 @@ pub(crate) fn sync_back_pre_switch_snapshot(
     snapshot: &StoreSnapshot,
     now_unix: i64,
 ) -> CliResult<Option<String>> {
-    let Some(extracted) = pre_snap
+    let Some(mut extracted) = pre_snap
         .effective_slot_bytes()
         .and_then(|b| extract_session_token_from_bytes(b, "Active session slot").ok())
     else {
         return Ok(None);
     };
+    extracted.is_unified |= pre_snap.effective_slot_mode().is_unified();
     let Some(owner) = resolve_owner_for_extracted(&extracted, snapshot, None) else {
         return Ok(None);
     };
@@ -265,32 +284,7 @@ pub(crate) fn sync_back_active_slot_for_account(
     account_id: &str,
     now_unix: i64,
 ) -> CliResult<bool> {
-    let keyring_bytes = if backend.uses_keyring() {
-        match backend.read_raw_keyring_secret() {
-            Ok(opt) => opt,
-            Err(_) => return Ok(false),
-        }
-    } else {
-        None
-    };
-    let raw_bytes = keyring_bytes.or_else(|| {
-        backend
-            .uses_file()
-            .then(|| {
-                read_regular_file_opt_bounded(
-                    &repo.paths().active_slot_file,
-                    MAX_STORE_FILE_BYTES,
-                    "Active session file",
-                )
-                .ok()
-                .flatten()
-            })
-            .flatten()
-    });
-    let Some(extracted) = raw_bytes
-        .as_deref()
-        .and_then(|b| extract_session_token_from_bytes(b, "Active session slot").ok())
-    else {
+    let Ok((extracted, _)) = read_local_active_session_token(repo.paths(), backend) else {
         return Ok(false);
     };
     let snapshot = repo.read_snapshot()?;
@@ -504,6 +498,7 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
     let latest_target = repo.read_account_unchecked(&target_initial.id)?;
     validate_target_usable(&latest_target)?;
 
+    let target_mode = SlotMode::from_is_unified(latest_target.token.effective_is_unified());
     let payload = serialize_session_payload_for_slot(&latest_target, paths.slot_kind, commit_now)?;
     let target_digest = bytes_sha256_hex(payload.as_bytes());
     let journal = SwitchJournal::new_switch(
@@ -512,11 +507,12 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
         latest_target.id.clone(),
         outgoing_owner.clone(),
         target_digest,
+        target_mode,
         commit_now,
     );
     repo.with_write_lock(|tx| write_journal_create_new(tx.paths(), &journal))?;
 
-    if let Err(write_err) = backend.write_slot(paths, &payload) {
+    if let Err(write_err) = backend.write_slot_for_mode(paths, target_mode, &payload) {
         return Err(handle_slot_mutation_err(
             repo, backend, &journal, write_err, "write",
         ));
@@ -525,7 +521,7 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
     if backend.uses_file() {
         let _ = cleanup_owned_orphan_temp_files(
             &paths.active_slot_dir,
-            Some(paths.active_slot_filename()),
+            Some(paths.slot_filename_for_mode(target_mode)),
             Duration::from_secs(60),
         );
     }
@@ -846,6 +842,8 @@ mod tests {
                 granted_scopes: None,
                 project_id: None,
                 is_gcp_tos: true,
+                is_unified: false,
+                auth_method: None,
             },
             1_700_000_000,
         )

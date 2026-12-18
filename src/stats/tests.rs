@@ -1807,7 +1807,7 @@ fn stats_narrow_60_col_layout_and_unreadable_notice_fit_bounds() {
     assert!(list_60.lines().all(|l| UnicodeWidthStr::width(l) <= 60));
     assert!(list_60.contains("Note   : 1 database(s) skipped"));
     assert!(list_60.contains("Time") && list_60.contains("Dur") && list_60.contains("St"));
-    assert!(!list_60.contains("TTFT") && !list_60.contains("TPS"));
+    assert!(!list_60.contains("TTFT") && list_60.contains("TPS"));
     let list_full = list.render_human_for_width(None);
     assert!(list_full.contains("TTFT") && list_full.contains("TPS"));
 }
@@ -1825,10 +1825,12 @@ fn pair_steps_by_unique_request_id_across_reordered_turn_and_missing_gen_turn() 
     conn.execute_batch(ddl).unwrap();
     let ins_s = "INSERT INTO steps VALUES (?1, 15, ?2, ?3)";
     let ins_g = "INSERT INTO gen_metadata VALUES (?1, ?2)";
+    let t1 = "00000000-0000-4000-8000-000000000001";
+    let t2 = "00000000-0000-4000-8000-000000000002";
     for (i, st, dt, stu, srid, gtu, grid, out) in [
-        (1i64, 3i64, 100u64, "t1", b"ra", Some("t1"), b"rb", 53u64),
-        (2, 6, 200, "t1", b"rb", Some("t1"), b"ra", 42),
-        (3, 3, 300, "t2", b"rc", None, b"rc", 65),
+        (1i64, 3i64, 100u64, t1, b"ra", Some(t1), b"rb", 53u64),
+        (2, 6, 200, t1, b"rb", Some(t1), b"ra", 42),
+        (3, 3, 300, t2, b"rc", None, b"rc", 65),
     ] {
         let mut m = pb_bytes(1, &pb_varint(1, ts0 as u64 + dt));
         m.extend(pb_bytes(12, stu.as_bytes()));

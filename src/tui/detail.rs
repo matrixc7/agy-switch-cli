@@ -122,7 +122,13 @@ pub(super) fn build_account_detail_lines(
         .as_deref()
         .map(terminal_text)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "antigravity_enterprise".into());
+        .unwrap_or_else(|| {
+            if acc.token.is_unified {
+                crate::oauth::unified::UNIFIED_CLIENT_KEY.into()
+            } else {
+                "antigravity_enterprise".into()
+            }
+        });
     push_wrapped_detail_field(
         &mut lines,
         "OAuth   : ",

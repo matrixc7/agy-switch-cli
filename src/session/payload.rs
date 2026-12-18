@@ -110,9 +110,15 @@ pub fn serialize_session_payload(token: &TokenRecord) -> CliResult<String> {
     serialize_session_payload_with_meta(token, None, None)
 }
 
-/// Serialize the active official `agy` slot payload preserving compact `id_token_email` (`agy 1.5+`).
+/// Serialize the active official `agy` slot payload preserving `auth_method`, `unified`, and compact `id_token_email`.
 pub fn serialize_session_payload_for_account(account: &AccountRecord) -> CliResult<String> {
-    serialize_session_payload_with_meta(&account.token, None, Some(account.email.as_str()))
+    serialize_payload_inner(
+        &account.token,
+        account.token.auth_method.as_deref(),
+        Some(account.email.as_str()),
+        account.token.effective_is_unified(),
+        None,
+    )
 }
 
 /// Generate a 43-character unpadded Base64URL `writer_id` for Antigravity App 2.x slots.
@@ -130,11 +136,12 @@ pub fn serialize_session_payload_for_slot(
 ) -> CliResult<String> {
     match slot_kind {
         SlotKind::Cli => serialize_session_payload_for_account(account),
-        SlotKind::App => serialize_app_session_payload(
+        SlotKind::App => serialize_payload_inner(
             &account.token,
-            None,
+            account.token.auth_method.as_deref(),
             Some(account.email.as_str()),
-            now_unix,
+            account.token.effective_is_unified(),
+            Some(now_unix),
         ),
     }
 }
@@ -143,6 +150,7 @@ fn serialize_payload_inner(
     token: &TokenRecord,
     auth_method: Option<&str>,
     id_token_email: Option<&str>,
+    is_unified: bool,
     app_now_unix: Option<i64>,
 ) -> CliResult<String> {
     let f = prepare_serialize_fields(token, auth_method, id_token_email)?;
@@ -160,6 +168,8 @@ fn serialize_payload_inner(
     struct WirePayload<'a> {
         token: WireToken<'a>,
         auth_method: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unified: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         id_token: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +187,7 @@ fn serialize_payload_inner(
             expires_in: app_now_unix.map(|now| token.expiry_timestamp.saturating_sub(now).max(0)),
         },
         auth_method: &f.method,
+        unified: is_unified,
         id_token: app_now_unix.is_none().then_some(f.id_token).flatten(),
         id_token_email: f.email.as_deref(),
         writer_id: app_now_unix.map(|_| generate_app_writer_id()),
@@ -191,7 +202,13 @@ pub fn serialize_app_session_payload(
     id_token_email: Option<&str>,
     now_unix: i64,
 ) -> CliResult<String> {
-    serialize_payload_inner(token, auth_method, id_token_email, Some(now_unix))
+    serialize_payload_inner(
+        token,
+        auth_method.or(token.auth_method.as_deref()),
+        id_token_email,
+        token.effective_is_unified(),
+        Some(now_unix),
+    )
 }
 
 /// Serialize `antigravity-oauth-token` with optional `auth_method` and compact `id_token_email`.
@@ -200,7 +217,13 @@ pub fn serialize_session_payload_with_meta(
     auth_method: Option<&str>,
     id_token_email: Option<&str>,
 ) -> CliResult<String> {
-    serialize_payload_inner(token, auth_method, id_token_email, None)
+    serialize_payload_inner(
+        token,
+        auth_method.or(token.auth_method.as_deref()),
+        id_token_email,
+        token.effective_is_unified(),
+        None,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +233,7 @@ pub struct ParsedSessionPayload {
     pub expiry: Option<String>,
     pub auth_method: Option<String>,
     pub email_hint: Option<String>,
+    pub is_unified: bool,
 }
 
 pub fn bytes_sha256_hex(bytes: &[u8]) -> String {
@@ -225,6 +249,7 @@ pub struct ExtractedSessionToken {
     pub expiry: Option<String>,
     pub expiry_unix: Option<i64>,
     pub auth_method: Option<String>,
+    pub is_unified: bool,
     pub id_token: Option<String>,
     /// Derived email hint (`id_token` JWT `email` claim, falling back to `agy 1.5+` `id_token_email`).
     pub email_hint: Option<String>,
@@ -243,6 +268,7 @@ impl fmt::Debug for ExtractedSessionToken {
             .field("expiry", &self.expiry)
             .field("expiry_unix", &self.expiry_unix)
             .field("auth_method", &self.auth_method)
+            .field("is_unified", &self.is_unified)
             .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
             .field("email_hint", &self.email_hint)
             .field("raw_digest", &self.raw_digest)
@@ -302,6 +328,10 @@ pub fn extract_session_token_from_bytes(
         .get("auth_method")
         .and_then(|v| v.as_str())
         .and_then(sanitize_meta);
+    let is_unified = json
+        .get("unified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let compact_email = json
         .get("id_token_email")
         .and_then(|v| v.as_str())
@@ -317,6 +347,7 @@ pub fn extract_session_token_from_bytes(
         expiry,
         expiry_unix,
         auth_method,
+        is_unified,
         id_token,
         email_hint,
         raw_digest: bytes_sha256_hex(bytes),
@@ -333,6 +364,7 @@ pub fn parse_session_payload_bytes(bytes: &[u8]) -> Result<ParsedSessionPayload,
         expiry: extracted.expiry,
         auth_method: extracted.auth_method,
         email_hint: extracted.email_hint,
+        is_unified: extracted.is_unified,
     })
 }
 
@@ -397,6 +429,8 @@ mod tests {
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         }
     }
 

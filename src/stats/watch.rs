@@ -329,22 +329,11 @@ fn scan_extra_dirs_fingerprint(
             Probe::Unreadable => return Err(()),
         }
 
-        let mut children = Vec::new();
-        for item in fs::read_dir(&canon_root).map_err(|_| ())? {
-            let entry = item.map_err(|_| ())?;
-            let fname = entry.file_name();
-            if fname.as_bytes() == CONVERSATIONS_DIR.as_bytes() {
-                continue;
-            }
-            if entry.file_type().map_err(|_| ())?.is_dir() {
-                children.push((
-                    String::from_utf8_lossy(fname.as_bytes()).into_owned(),
-                    entry.path(),
-                ));
-            }
+        let (children, had_err) = super::extra_dirs::list_extra_root_child_dirs(&canon_root)?;
+        if had_err {
+            return Err(());
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-        for (child_idx, (_name, child_path)) in children.into_iter().enumerate() {
+        for (child_idx, child_path) in children.into_iter().enumerate() {
             entries.push((
                 format!("dir:extra/{root_idx}/child/{child_idx}"),
                 dir_identity(&child_path)?,

@@ -295,6 +295,8 @@ async fn managed_run_keeps_expired_slot_offline_and_isolates_dbus_on_explicit_fi
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now,
     );

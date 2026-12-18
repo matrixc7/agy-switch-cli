@@ -361,8 +361,8 @@ impl StatsListViewDto {
         if self.items.is_empty() {
             lines.push("  (no token usage recorded in selected range)".to_string());
         } else if let Some(cols) = max_cols.filter(|&c| c < NARROW_STATS_MAX_COLS) {
-            // Reduced 7-column narrow list: [Time, Model, In, Hit%, Out, Dur, St]
-            let rows: Vec<[String; 6]> = self
+            // Reduced 8-column narrow list: [Time, Model, In, Hit%, Out, Dur, TPS, St]
+            let rows: Vec<[String; 7]> = self
                 .items
                 .iter()
                 .map(|it| {
@@ -372,20 +372,22 @@ impl StatsListViewDto {
                         format_hit_tenths(it.hit_tenths),
                         format_short_tokens(it.output_tokens),
                         format_list_duration_cell(it.duration_seconds),
+                        it.output_tps
+                            .map_or_else(|| "—".to_string(), |t| (t.round() as u64).to_string()),
                         it.status.short_label().to_string(),
                     ]
                 })
                 .collect();
-            let mins = [4usize, 2, 4, 3, 3, 2];
-            let w: [usize; 6] = std::array::from_fn(|i| max_col_width(&rows, mins[i], |r| &r[i]));
+            let mins = [4usize, 2, 4, 3, 3, 3, 2];
+            let w: [usize; 7] = std::array::from_fn(|i| max_col_width(&rows, mins[i], |r| &r[i]));
             let non_model: usize = w.iter().sum();
-            let gap = if cols >= 2 + 12 + non_model + 12 {
+            let gap = if cols >= 2 + 12 + non_model + 14 {
                 "  "
             } else {
                 " "
             };
             let max_model_cap = cols
-                .saturating_sub(2 + 6 * gap.len() + non_model)
+                .saturating_sub(2 + 7 * gap.len() + non_model)
                 .clamp(6, 32);
             let models: Vec<(String, usize)> = self
                 .items
@@ -398,22 +400,26 @@ impl StatsListViewDto {
                 .max()
                 .unwrap_or(0)
                 .max(8usize.min(max_model_cap));
-            let fmt_row = |model: &str, c: [&str; 6]| {
+            let fmt_row = |model: &str, c: [&str; 7]| {
                 format!(
-                    "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
+                    "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
                     pad_right_display_width(c[0], w[0]),
                     pad_right_display_width(model, model_w),
                     pad_left_display_width(c[1], w[1]),
                     pad_left_display_width(c[2], w[2]),
                     pad_left_display_width(c[3], w[3]),
                     pad_left_display_width(c[4], w[4]),
-                    c[5],
+                    pad_left_display_width(c[5], w[5]),
+                    c[6],
                 )
             };
-            lines.push(fmt_row("Model", ["Time", "In", "Hit%", "Out", "Dur", "St"]));
+            lines.push(fmt_row(
+                "Model",
+                ["Time", "In", "Hit%", "Out", "Dur", "TPS", "St"],
+            ));
             lines.push(format!(
                 "  {}",
-                "─".repeat(non_model + model_w + 6 * gap.len())
+                "─".repeat(non_model + model_w + 7 * gap.len())
             ));
             for ((m_name, _), r) in models.iter().zip(rows.iter()) {
                 lines.push(fmt_row(m_name, std::array::from_fn(|i| r[i].as_str())));

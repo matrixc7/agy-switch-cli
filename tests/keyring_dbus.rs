@@ -1155,3 +1155,137 @@ fn auto_locked_keyring_fails_closed_without_unlock_on_import_and_switch() {
     assert!(ss.stats()["unlock_calls"].as_u64().unwrap_or(0) >= 1);
     assert!(ss.stats()["create_calls"].as_u64().unwrap_or(0) >= 1);
 }
+
+#[test]
+fn dual_backend_syncs_unified_flags_items_and_file_isolation_env() {
+    let env = IsolatedEnv::new();
+    env.init_agy_slot_dir();
+    let paths = env.paths();
+    let now = jiff::Timestamp::now().as_second();
+    let repo = env.repo();
+
+    let mut uni_acc = make_rich_sample_account("acc-uni-kr", "alice@example.com", now);
+    uni_acc.token.is_unified = true;
+    uni_acc.token.oauth_client_key = Some("antigravity_unified".into());
+    uni_acc.token.auth_method = Some("consumer".into());
+    let leg_acc = make_rich_sample_account("acc-leg-kr", "bob@example.com", now);
+    repo.with_write_lock(|tx| {
+        tx.upsert_account(uni_acc.clone(), false, now)?;
+        tx.upsert_account(leg_acc.clone(), false, now)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let Some(ss) = PrivateSecretServiceFixture::start(
+        &env,
+        "unified",
+        SecretServiceLayout::SingleLogin,
+        serde_json::json!({"login_locked": false, "item_locked": false, "fail_create_from_call": -1}),
+    ) else {
+        return;
+    };
+
+    // 1. Switch to unified under `dual`: writes keyring `antigravity-unified`, disk `*-unified`,
+    //    AND both `~/.gemini/antigravity-unified-session` + `<slot>-unified-session`.
+    let sw_uni = env
+        .cli_cmd()
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "dual", "--json", "switch", "alice@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sw_uni.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&sw_uni.stderr)
+    );
+    assert!(paths.keyring_unified_flag_file().exists());
+    assert!(paths.file_unified_flag_file().exists());
+    assert!(paths.unified_slot_file().exists());
+    let st_uni = env
+        .cli_cmd()
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "dual", "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(st_uni.status.code(), Some(0));
+    let st_uni_j: serde_json::Value = serde_json::from_slice(&st_uni.stdout).unwrap();
+    assert_eq!(st_uni_j["slot_mode"], "unified");
+
+    // 2. Switch to legacy under `dual`: writes legacy keyring/file and removes BOTH flags & unified replicas.
+    let sw_leg = env
+        .cli_cmd()
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "dual", "--json", "switch", "bob@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sw_leg.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&sw_leg.stderr)
+    );
+    assert!(!paths.keyring_unified_flag_file().exists());
+    assert!(!paths.file_unified_flag_file().exists());
+    assert!(!paths.unified_slot_file().exists());
+    assert!(paths.active_slot_file.exists());
+    let st_leg = env
+        .cli_cmd()
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "dual", "--json", "status"])
+        .output()
+        .unwrap();
+    let st_leg_j: serde_json::Value = serde_json::from_slice(&st_leg.stdout).unwrap();
+    assert_eq!(st_leg_j["slot_mode"], "legacy");
+
+    // 3. Explicit `--backend file` injects `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for `run` & `quota --refresh`.
+    let env_log = env.tmp_path().join("agy-env.log");
+    let fake_bin_dir = env.tmp_path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_agy = write_fake_agy_script(
+        &fake_bin_dir,
+        "agy",
+        &format!(
+            "#!/bin/sh\n\
+             printf 'FORCE=%s|DBUS=%s\\n' \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$DBUS_SESSION_BUS_ADDRESS\" >> '{}'\n\
+             if [ \"$1\" = \"-p\" ]; then printf '{{\"status\":\"SUCCESS\",\"response\":\"ok\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.9,\"reset_time\":\"2099-12-03T07:17:01Z\"}}]}}]}}}}}}\\n'; fi\n",
+            env_log.display()
+        ),
+    );
+    let run_out = env
+        .cli_cmd()
+        .env("AGY_SWITCH_CLI_AGY_BIN", &fake_agy)
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "file", "run", "--", "agy", "--noop"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let q_out = env
+        .cli_cmd()
+        .env("AGY_SWITCH_CLI_AGY_BIN", &fake_agy)
+        .env("DBUS_SESSION_BUS_ADDRESS", ss.bus_addr())
+        .args(["--backend", "file", "quota", "--refresh"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        q_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    let log_txt = fs::read_to_string(&env_log).unwrap();
+    let lines: Vec<&str> = log_txt.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected 2 subprocess invocations: {log_txt}"
+    );
+    for l in lines {
+        assert!(l.contains("FORCE=1|DBUS=unix:path=/dev/null"), "got: {l}");
+    }
+}

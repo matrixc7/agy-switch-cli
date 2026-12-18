@@ -476,7 +476,7 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
 
         // Shrink to 60x15 -> shows 60x16 too-small prompt and blocks Tab view toggle;
         // resize to 60x16 -> renders reduced Summary with compact Live bar still on summary view,
-        // then Tab switches to reduced 7-col List view, and 59x16 triggers too-small prompt.
+        // then Tab switches to reduced 8-col List view (with TPS), and 59x16 triggers too-small prompt.
         screen.clear();
         pty.resize(60, 15);
         let small_watch = pty.wait_for_text(&mut screen, "Too small 60x15", 80);
@@ -500,8 +500,9 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
         assert!(
             narrow_list.contains("Live [list] 1s")
                 && narrow_list.contains("Dur")
+                && narrow_list.contains("TPS")
                 && !narrow_list.contains("TTFT"),
-            "60x16 list view did not use reduced narrow columns:\n{narrow_list}"
+            "60x16 list view did not use reduced 8-col layout with TPS:\n{narrow_list}"
         );
         screen.clear();
         pty.resize(60, 20);

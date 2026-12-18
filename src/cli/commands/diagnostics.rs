@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct CurrentDiagnosticView {
     pub(super) view: StatusViewDto,
+    pub(super) slot_mode: crate::session::slotted::SlotMode,
     pub(super) journal_diag: JournalDiagnosis,
     pub(super) supported_models: Option<Vec<String>>,
     pub(super) display_groups: Vec<DisplayQuotaGroup>,
@@ -16,6 +17,7 @@ pub(super) fn collect_current_view(
     let paths = repo.paths();
     let snap = repo.read_snapshot()?;
     let replica_state = backend.inspect_replicas(paths);
+    let slot_mode = replica_state.effective_slot_mode();
     let slot_state = replica_state.effective_slot_state();
     let session_identity = resolve_session_identity(slot_state, &snap);
     let runtime_state = observe_runtime_state(paths);
@@ -50,6 +52,7 @@ pub(super) fn collect_current_view(
 
     Ok(CurrentDiagnosticView {
         view,
+        slot_mode,
         journal_diag,
         supported_models,
         display_groups,
@@ -65,10 +68,12 @@ pub(super) fn handle_current(
 ) -> CliResult<()> {
     let current = collect_current_view(repo, backend, now_unix)?;
     let paths = repo.paths();
+    let effective_slot_path = paths.slot_file_for_mode(current.slot_mode);
     if json_mode {
         print_json(&serde_json::json!({
             "slot": paths.slot_kind.as_str(),
-            "slot_path": paths.active_slot_file.to_string_lossy().into_owned(),
+            "slot_mode": current.slot_mode.as_str(),
+            "slot_path": effective_slot_path.to_string_lossy().into_owned(),
             "selected_account": current.view.selected_account,
             "session_identity": current.view.session_identity,
             "runtime_state": current.view.runtime_state,
@@ -213,11 +218,14 @@ pub(super) async fn handle_status(
         .map(|(_, w)| w.clone())
         .unwrap_or_default();
 
+    let slot_mode = replica_state.effective_slot_mode();
+    let effective_slot_path = paths.slot_file_for_mode(slot_mode);
     let report = serde_json::json!({
         "cli_version": CLI_PKG_VERSION,
         "backend": backend.name(),
         "slot": paths.slot_kind.as_str(),
-        "slot_path": paths.active_slot_file.to_string_lossy().into_owned(),
+        "slot_mode": slot_mode.as_str(),
+        "slot_path": effective_slot_path.to_string_lossy().into_owned(),
         "store_ok": store_ok,
         "store_error": snap_res.as_ref().err().map(|e| &e.message),
         "pending_auth_ok": pending_auth_res.is_ok(),
@@ -292,7 +300,7 @@ pub(super) async fn handle_status(
         println!(
             "  Slot:              {} ({})",
             paths.slot_kind.as_str(),
-            terminal_text(&paths.active_slot_file.to_string_lossy())
+            terminal_text(&effective_slot_path.to_string_lossy())
         );
         println!("  Store status:      OK");
         println!("  Journal status:    {:?}", journal_diag);

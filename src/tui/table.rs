@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TableColMode {
-    Compact4Col,
+    Compact5Col,
     Standard5Col,
     Standard6ColWithId,
 }
@@ -13,8 +13,24 @@ impl TableColMode {
         matches!(self, Self::Standard6ColWithId)
     }
 
-    fn show_last_used_col(self) -> bool {
-        matches!(self, Self::Standard5Col | Self::Standard6ColWithId)
+    fn is_compact(self) -> bool {
+        matches!(self, Self::Compact5Col)
+    }
+
+    fn last_used_header(self) -> &'static str {
+        if self.is_compact() {
+            "Last Used"
+        } else {
+            "Last Used (dur)"
+        }
+    }
+
+    fn state_label(self, disabled: bool, validation_blocked: bool) -> &'static str {
+        if self.is_compact() && !disabled && validation_blocked {
+            "verify"
+        } else {
+            account_state_label(disabled, validation_blocked)
+        }
     }
 }
 
@@ -29,8 +45,6 @@ pub(super) struct AccountTableLayout {
 }
 
 impl AccountTableLayout {
-    const LAST_USED_HDR: &'static str = "Last Used (dur)";
-
     pub(super) fn compute(
         accounts: &[crate::domain::account::AccountRecord],
         last_used_cells: &[String],
@@ -39,8 +53,7 @@ impl AccountTableLayout {
         now_unix: i64,
     ) -> Self {
         let show_id = mode.show_id_col();
-        let show_last = mode.show_last_used_col();
-        let num_table_cols = 4 + usize::from(show_last) + usize::from(show_id);
+        let num_table_cols = 5 + usize::from(show_id);
         let table_border_overhead = 3 * num_table_cols + 1;
         let idx_col_w = accounts.len().max(1).to_string().len().max(3);
         let sel_col_w = 3usize;
@@ -54,28 +67,23 @@ impl AccountTableLayout {
         } else {
             0
         };
-        let last_used_col_w = if show_last {
-            let hdr_w = display_width(Self::LAST_USED_HDR);
-            last_used_cells
-                .iter()
-                .map(|s| display_width(s))
-                .max()
-                .unwrap_or(hdr_w)
-                .clamp(hdr_w, 22)
-        } else {
-            0
-        };
+        let hdr_w = display_width(mode.last_used_header());
+        let max_last_w = if mode.is_compact() { hdr_w } else { 22 };
+        let last_used_col_w = last_used_cells
+            .iter()
+            .map(|s| display_width(s))
+            .max()
+            .unwrap_or(hdr_w)
+            .clamp(hdr_w, max_last_w);
+        let max_state_w = if mode.is_compact() { 8 } else { 14 };
         let state_col_w = accounts
             .iter()
             .map(|a| {
-                display_width(account_state_label(
-                    a.disabled,
-                    a.is_validation_blocked_at(now_unix),
-                ))
+                display_width(mode.state_label(a.disabled, a.is_validation_blocked_at(now_unix)))
             })
             .max()
             .unwrap_or(5)
-            .clamp(5, 14);
+            .clamp(5, max_state_w);
         let non_email_total = table_border_overhead
             + idx_col_w
             + sel_col_w
@@ -99,9 +107,7 @@ impl AccountTableLayout {
             r.push(String::new());
         }
         r.push(truncate_to_cols(&label, self.email_col_budget));
-        if self.mode.show_last_used_col() {
-            r.push(String::new());
-        }
+        r.push(String::new());
         r.push(String::new());
         r
     }
@@ -116,7 +122,7 @@ impl AccountTableLayout {
     ) -> Vec<String> {
         let (start, end, show_top_dots, show_bottom_dots) = window;
         let show_id = self.mode.show_id_col();
-        let show_last = self.mode.show_last_used_col();
+        let is_compact = self.mode.is_compact();
 
         let mut widths = vec![self.idx_col_w, self.sel_col_w];
         let mut headers = vec!["#".to_string(), "Sel".to_string()];
@@ -126,10 +132,8 @@ impl AccountTableLayout {
         }
         widths.push(self.email_col_budget);
         headers.push("Email".into());
-        if show_last {
-            widths.push(self.last_used_col_w);
-            headers.push(Self::LAST_USED_HDR.into());
-        }
+        widths.push(self.last_used_col_w);
+        headers.push(self.mode.last_used_header().into());
         widths.push(self.state_col_w);
         headers.push("State".into());
 
@@ -141,24 +145,23 @@ impl AccountTableLayout {
             let is_active = active_slot_id == Some(acc.id.as_str());
             let pointer =
                 format_row_marker(idx == cur, is_active, view.marked_ids.contains(&acc.id));
-            let state =
-                account_state_label(acc.disabled, acc.is_validation_blocked_at(view.now_unix));
+            let state = self
+                .mode
+                .state_label(acc.disabled, acc.is_validation_blocked_at(view.now_unix));
             let mut r = vec![(idx + 1).to_string(), pointer.to_string()];
             if show_id {
                 r.push(truncate_to_cols(&terminal_text(&acc.id), self.id_col_w));
             }
-            let raw_email = if show_last {
-                format_account_email_with_label(acc)
-            } else {
+            let raw_email = if is_compact {
                 terminal_text(&acc.email)
+            } else {
+                format_account_email_with_label(acc)
             };
             r.push(truncate_to_cols(&raw_email, self.email_col_budget));
-            if show_last {
-                r.push(truncate_to_cols(
-                    &last_used_cells[idx],
-                    self.last_used_col_w,
-                ));
-            }
+            r.push(truncate_to_cols(
+                &last_used_cells[idx],
+                self.last_used_col_w,
+            ));
             r.push(truncate_to_cols(state, self.state_col_w));
             data_rows.push(r);
         }
@@ -173,8 +176,8 @@ impl AccountTableLayout {
                 .map(|s| display_width(s))
                 .max()
                 .unwrap_or(0);
-            *w = if !show_last && c_idx == 2 {
-                // Keep Compact4Col table spanning cleanly across available width without shrinking jaggedly.
+            *w = if is_compact && c_idx == 2 {
+                // Keep Compact5Col table spanning cleanly across available width without shrinking jaggedly.
                 self.email_col_budget.max(content_max)
             } else {
                 content_max

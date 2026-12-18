@@ -378,11 +378,25 @@ fn find_matching_account_in_slice<'a>(
         let same_rt = !rt_trimmed.is_empty()
             && (acc.token.refresh_token.trim() == rt_trimmed
                 || acc.has_superseded_refresh_token(rt_trimmed));
+        let builtin_client_pair = matches!(
+            (acc.token.oauth_client_key.as_deref(), client_key),
+            (
+                Some(
+                    crate::oauth::registry::BUILTIN_CLIENT_KEY
+                        | crate::oauth::unified::UNIFIED_CLIENT_KEY
+                ),
+                Some(
+                    crate::oauth::registry::BUILTIN_CLIENT_KEY
+                        | crate::oauth::unified::UNIFIED_CLIENT_KEY
+                )
+            )
+        );
         let same_email_and_compatible_client = !email_trimmed.is_empty()
             && acc.email.eq_ignore_ascii_case(email_trimmed)
             && (acc.token.oauth_client_key.as_deref() == client_key
                 || acc.token.oauth_client_key.is_none()
-                || client_key.is_none());
+                || client_key.is_none()
+                || builtin_client_pair);
         same_id || same_rt || same_email_and_compatible_client
     })
 }
@@ -535,6 +549,8 @@ impl<'a> StoreWriteTx<'a> {
                     .token
                     .granted_scopes
                     .or(candidate.token.granted_scopes);
+                latest.token.is_unified |= candidate.token.is_unified;
+                latest.token.auth_method = latest.token.auth_method.or(candidate.token.auth_method);
             } else {
                 let project_id = candidate
                     .token
@@ -1153,6 +1169,8 @@ mod tests {
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         };
         let mut acc = AccountRecord::new(
             "acc-0001".into(),

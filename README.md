@@ -23,7 +23,7 @@
 从本仓库 Releases 下载对应架构（`x86_64` / `aarch64`）的预编译压缩包并校验 SHA256：
 
 ```bash
-VER=v1.4.4
+VER=v1.5.0
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/matrixc7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/matrixc7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -84,7 +84,7 @@ agy-switch-cli tui
 |---|---|
 | `agy-switch-cli status` | 只读巡检生效后端、槽位（`cli`/`app`）、本地仓库与官方客户端版本 |
 | `agy-switch-cli auth login [--ssh]` | 通过 PKCE 添加 Google 账号（重新授权用 `auth reauthorize`） |
-| `agy-switch-cli accounts list / add / import / export` | 管理账号列表与顺序，离线导入本机槽位或备份包，联网兑换并入库裸 Token，导出备份 |
+| `agy-switch-cli accounts list / add / label / import / export` | 管理账号列表、顺序与自定义标签，离线导入本机槽位或备份包，联网兑换并入库裸 Token，导出备份 |
 | `agy-switch-cli current` | 查看当前生效账号、运行中进程状态与模型分组信息 |
 | `agy-switch-cli quota [--refresh \| <ID\|EMAIL> \| --all]` | 查看双窗口配额表；加 `--refresh` 委托官方 `agy` 刷新活跃 `cli` 槽位 |
 | `agy-switch-cli refresh [<ACTIVE_ID\|EMAIL>]` | 委托官方 `agy` 刷新当前活跃 `cli` 槽位配额并回采最新令牌 |
@@ -138,10 +138,16 @@ systemctl --user daemon-reload 2>/dev/null || true
 
 以下同系列项目职责正交，可独立或组合使用：
 
-- **[`agy-context-unlock`](https://github.com/matrixc7/agy-context-unlock)**：解除命令行工具 `antigravity-cli`（`/usr/bin/agy`）的 256K 本地上下文压缩限制，并支持 `/model` 持久化与 Kettu 等 ACP 无头模式。
 - **[`antigravity-context-unlock`](https://github.com/matrixc7/antigravity-context-unlock)**：解除 Antigravity 桌面端引擎（`language_server`）的本地上下文自动压缩限制。
 - **[`antigravity-uipatch`](https://github.com/matrixc7/antigravity-uipatch)**：解锁 Antigravity 桌面端隐藏工作台、开发者持久化开关与上下文用量指示器。
 
 感谢上游项目 [`anglee0323/agy-switch`](https://github.com/anglee0323/agy-switch) 及其贡献者提供的原始领域探索与桌面端参考实现。
 
-在本项目的独立无头架构重构、核心实现、测试验证与独立安全审查中，主要工作由以下大语言模型协作完成：**Gemini 4 Carbon / Neon**（架构重构、四级锁与防回退核心代码、测试矩阵、跨架构静态构建与中文文档）与 **GPT 6.1 Sol / 6.2 Sol**（独立第三方源码深审、并发与故障注入验证及发布放行签核）；仓库维护者提供了需求定义、验证环境与全流程把关。谨致谢意。
+在本项目的独立无头架构重构、核心实现、测试验证与独立安全审查中，主要工作由以下大语言模型与维护者协作完成：
+
+- **Gemini 4 Carbon / Neon**：架构重构、四级锁与防回退核心代码、测试矩阵、跨架构静态构建与中文文档。
+- **GPT 6.1 Sol / 6.2 Sol / 6.3 Astra**：独立第三方源码深审、并发与故障注入验证及发布放行签核。
+- **GLM 5.3**：风险契约维护、独立分诊裁决与发布后复盘。
+- **仓库维护者**：需求定义、验证环境与全流程把关。
+
+谨致谢意。

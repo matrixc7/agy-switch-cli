@@ -6,6 +6,10 @@ use crate::domain::token::{parse_scope_string, token_digest, TokenRecord};
 use crate::error::{CliError, CliResult};
 use crate::oauth::flow::PreparedAuthSession;
 use crate::oauth::registry::{OAuthClientConfig, OAuthClientRegistry};
+use crate::oauth::unified::{
+    auth_method_for_client, exchange_scope_for_client, refresh_scope_for_client,
+    validate_unified_token_client_compat,
+};
 use crate::store::fs_atomic::{map_io_error, remove_file_durable};
 use crate::store::repository::StoreRepository;
 use crate::transport::client::{
@@ -88,7 +92,7 @@ fn trim_non_empty(raw: Option<&str>) -> Option<String> {
 fn build_token_record(
     raw: RawTokenResponse,
     refresh_token: String,
-    client_key: String,
+    client: &OAuthClientConfig,
     inherit: Option<&TokenRecord>,
     is_gcp_tos: bool,
     post_now: i64,
@@ -104,11 +108,13 @@ fn build_token_record(
             .id_token
             .filter(|s| !s.trim().is_empty())
             .or_else(|| inherit.and_then(|t| t.id_token.clone())),
-        oauth_client_key: Some(client_key),
+        oauth_client_key: Some(client.key.clone()),
         granted_scopes: parse_scope_string(raw.scope.as_deref())
             .or_else(|| inherit.and_then(|t| t.granted_scopes.clone())),
         project_id: inherit.and_then(|t| t.project_id.clone()),
         is_gcp_tos,
+        is_unified: client.is_unified || inherit.is_some_and(|t| t.is_unified),
+        auth_method: auth_method_for_client(client, inherit.and_then(|t| t.auth_method.as_deref())),
     }
 }
 
@@ -307,7 +313,7 @@ pub async fn exchange_authorization_code(
     now_unix: i64,
 ) -> CliResult<TokenRecord> {
     let clock = AnchoredClock::new(now_unix);
-    let form = vec![
+    let mut form = vec![
         ("client_id".into(), session.client.client_id.clone()),
         ("client_secret".into(), session.client.client_secret.clone()),
         ("code".into(), code.to_string()),
@@ -315,6 +321,9 @@ pub async fn exchange_authorization_code(
         ("redirect_uri".into(), session.redirect_uri.clone()),
         ("grant_type".into(), "authorization_code".into()),
     ];
+    if let Some(scope) = exchange_scope_for_client(&session.client) {
+        form.push(("scope".into(), scope.into()));
+    }
 
     let raw = execute_token_form(transport, endpoints, &session.client, form)
         .await
@@ -331,7 +340,7 @@ pub async fn exchange_authorization_code(
     Ok(build_token_record(
         raw,
         refresh_token,
-        session.client.key.clone(),
+        &session.client,
         None,
         true,
         post_now,
@@ -389,14 +398,19 @@ fn resolve_refresh_client(
     registry: &OAuthClientRegistry,
     bound_key: Option<&str>,
     explicit_client_key: Option<&str>,
+    is_unified_token: bool,
 ) -> CliResult<Option<OAuthClientConfig>> {
-    if let Some(key) = bound_key {
-        Ok(Some(registry.require_bound_client(key)?))
+    let chosen = if let Some(key) = bound_key {
+        Some(registry.require_bound_client(key)?)
     } else if let Some(key) = explicit_client_key {
-        Ok(Some(registry.select_for_login(Some(key))?))
+        Some(registry.select_for_login(Some(key))?)
     } else {
-        Ok(None)
+        None
+    };
+    if let Some(ref client) = chosen {
+        validate_unified_token_client_compat(is_unified_token, client)?;
     }
+    Ok(chosen)
 }
 
 async fn refresh_raw_with_client(
@@ -405,13 +419,16 @@ async fn refresh_raw_with_client(
     client: &OAuthClientConfig,
     refresh_token: &str,
 ) -> Result<RawTokenResponse, OAuthError> {
-    // RFC 6749 §6: omit `scope` on refresh to inherit original granted scopes.
-    let form = vec![
+    // Legacy: omit `scope` (RFC 6749 §6). Unified (`flexible-api`): request downscoped identity scope.
+    let mut form = vec![
         ("client_id".into(), client.client_id.clone()),
         ("client_secret".into(), client.client_secret.clone()),
         ("refresh_token".into(), refresh_token.to_string()),
         ("grant_type".into(), "refresh_token".into()),
     ];
+    if let Some(scope) = refresh_scope_for_client(client) {
+        form.push(("scope".into(), scope.into()));
+    }
     execute_token_form(transport, endpoints, client, form).await
 }
 
@@ -421,18 +438,19 @@ async fn execute_raw_refresh(
     registry: &OAuthClientRegistry,
     preselected: Option<OAuthClientConfig>,
     refresh_token: &str,
-) -> Result<(RawTokenResponse, String), OAuthError> {
+    is_unified_hint: bool,
+) -> Result<(RawTokenResponse, OAuthClientConfig), OAuthError> {
     if let Some(client) = preselected {
         return refresh_raw_with_client(transport, endpoints, &client, refresh_token)
             .await
-            .map(|raw| (raw, client.key));
+            .map(|raw| (raw, client));
     }
-    let candidates = registry.legacy_probe_candidates();
+    let candidates = registry.probe_candidates_for(is_unified_hint);
     let mut last_err: Option<OAuthError> = None;
     for (idx, client) in candidates.iter().enumerate() {
         let has_more = idx + 1 < candidates.len();
         match refresh_raw_with_client(transport, endpoints, client, refresh_token).await {
-            Ok(raw) => return Ok((raw, client.key.clone())),
+            Ok(raw) => return Ok((raw, client.clone())),
             Err(err) if has_more && err.0 == OAuthErrorKind::ClientAuthMismatch => {
                 last_err = Some(err);
             }
@@ -450,7 +468,7 @@ async fn execute_raw_refresh(
 fn normalize_refreshed_token(
     raw: RawTokenResponse,
     prev_rt: &str,
-    used_client_key: String,
+    used_client: &OAuthClientConfig,
     inherit: Option<&TokenRecord>,
     is_gcp_tos: bool,
     post_now: i64,
@@ -458,14 +476,7 @@ fn normalize_refreshed_token(
     let rotated_rt =
         trim_non_empty(raw.refresh_token.as_deref()).unwrap_or_else(|| prev_rt.to_string());
     let was_rotated = rotated_rt != prev_rt;
-    let token = build_token_record(
-        raw,
-        rotated_rt,
-        used_client_key,
-        inherit,
-        is_gcp_tos,
-        post_now,
-    );
+    let token = build_token_record(raw, rotated_rt, used_client, inherit, is_gcp_tos, post_now);
     (token, was_rotated)
 }
 
@@ -637,29 +648,39 @@ async fn refresh_existing_account_for_add(
             ));
         }
     }
+    let is_unified_existing = existing_acc.token.effective_is_unified();
     let preselected = resolve_refresh_client(
         registry,
         existing_acc.token.oauth_client_key.as_deref(),
         explicit_client_key,
+        is_unified_existing,
     )?;
-    let (raw, used_client_key) =
-        match execute_raw_refresh(transport, endpoints, registry, preselected, rt_trimmed).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Err(handle_account_refresh_oauth_error(
-                    repo,
-                    existing_id,
-                    err,
-                    clock.now_unix(),
-                ));
-            }
-        };
+    let (raw, used_client) = match execute_raw_refresh(
+        transport,
+        endpoints,
+        registry,
+        preselected,
+        rt_trimmed,
+        is_unified_existing,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Err(handle_account_refresh_oauth_error(
+                repo,
+                existing_id,
+                err,
+                clock.now_unix(),
+            ));
+        }
+    };
 
     let post_now = clock.now_unix();
     let (new_token, was_rotated) = normalize_refreshed_token(
         raw,
         rt_trimmed,
-        used_client_key,
+        &used_client,
         Some(&existing_acc.token),
         existing_acc.token.is_gcp_tos,
         post_now,
@@ -951,14 +972,20 @@ pub async fn bootstrap_and_persist_refresh_token(
             (prev_p.id, next_tok)
         }
     } else {
-        let preselected = resolve_refresh_client(registry, None, explicit_client_key)?;
-        let (raw, used_client_key) =
-            execute_raw_refresh(transport, endpoints, registry, preselected, rt_trimmed)
-                .await
-                .map_err(OAuthError::into_cli_error)?;
+        let preselected = resolve_refresh_client(registry, None, explicit_client_key, false)?;
+        let (raw, used_client) = execute_raw_refresh(
+            transport,
+            endpoints,
+            registry,
+            preselected,
+            rt_trimmed,
+            false,
+        )
+        .await
+        .map_err(OAuthError::into_cli_error)?;
         let post_now = clock.now_unix();
         let (tok, was_rotated) =
-            normalize_refreshed_token(raw, rt_trimmed, used_client_key, None, true, post_now);
+            normalize_refreshed_token(raw, rt_trimmed, &used_client, None, true, post_now);
         let pending = PendingAuthRecord::new(
             PendingAuthFlow::AddToken,
             tok.clone(),
@@ -1069,17 +1096,20 @@ async fn refresh_pending_record_token(
         endpoints,
         registry,
     } = rt;
+    let is_unified_pending = rec.token.effective_is_unified();
     let bound_client = resolve_refresh_client(
         registry,
         rec.token.oauth_client_key.as_deref(),
         explicit_client_key,
+        is_unified_pending,
     )?;
-    let (raw, used_key) = execute_raw_refresh(
+    let (raw, used_client) = execute_raw_refresh(
         transport,
         endpoints,
         registry,
         bound_client,
         &rec.token.refresh_token,
+        is_unified_pending,
     )
     .await
     .map_err(OAuthError::into_cli_error)?;
@@ -1087,7 +1117,7 @@ async fn refresh_pending_record_token(
     let (next_token, was_rotated) = normalize_refreshed_token(
         raw,
         &rec.token.refresh_token,
-        used_key,
+        &used_client,
         Some(&rec.token),
         is_gcp_tos,
         post_now,
@@ -1275,6 +1305,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: "csec".into(),
             is_builtin: true,
+            is_unified: false,
             request_scopes: crate::oauth::registry::default_request_scopes(),
             required_scopes: crate::oauth::registry::default_required_scopes(),
         };

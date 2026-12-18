@@ -135,13 +135,26 @@ pub fn resolve_slot_kind_for_home(
         SlotChoice::App => Ok(SlotKind::App),
         SlotChoice::Auto => {
             let gemini_root = resolve_trusted_gemini_root(home_dir);
-            let cli_file = gemini_root
-                .join("antigravity-cli")
-                .join("antigravity-oauth-token");
-            let app_file = gemini_root.join("jetski-standalone-oauth-token");
-            let cli_exists = path_entry_exists_nofollow(&cli_file);
-            let app_exists = path_entry_exists_nofollow(&app_file);
-            match (cli_exists, app_exists) {
+            let cli_dir = gemini_root.join("antigravity-cli");
+            let cli_paths = [
+                cli_dir.join("antigravity-oauth-token"),
+                cli_dir.join("antigravity-oauth-token-unified"),
+                cli_dir.join("antigravity-oauth-token-unified-session"),
+            ];
+            let app_paths = [
+                gemini_root.join("jetski-standalone-oauth-token"),
+                gemini_root.join("jetski-standalone-oauth-token-unified"),
+                gemini_root.join("jetski-standalone-oauth-token-unified-session"),
+            ];
+            let has_any = |ps: &[PathBuf; 3]| ps.iter().any(|p| path_entry_exists_nofollow(p));
+            fn pick_disp(ps: &[PathBuf; 3]) -> &Path {
+                if path_entry_exists_nofollow(&ps[2]) || !path_entry_exists_nofollow(&ps[0]) {
+                    &ps[1]
+                } else {
+                    &ps[0]
+                }
+            }
+            match (has_any(&cli_paths), has_any(&app_paths)) {
                 (true, false) => Ok(SlotKind::Cli),
                 (false, true) => Ok(SlotKind::App),
                 (true, true) => Err(CliError::new(
@@ -149,8 +162,8 @@ pub fn resolve_slot_kind_for_home(
                     "ambiguous_slot",
                     format!(
                         "Both `cli` ('{}') and `app` ('{}') credential slot files exist. Pass `--slot cli` or `--slot app` (or set `\"slot\": \"cli\"` / `\"slot\": \"app\"` in `config.json`) to choose which slot to operate on.",
-                        cli_file.display(),
-                        app_file.display()
+                        pick_disp(&cli_paths).display(),
+                        pick_disp(&app_paths).display()
                     ),
                 )),
                 (false, false) => {
@@ -271,6 +284,41 @@ impl HeadlessPaths {
             SlotKind::Cli => "antigravity-oauth-token",
             SlotKind::App => "jetski-standalone-oauth-token",
         }
+    }
+
+    pub fn slot_filename_for_mode(&self, mode: crate::session::slotted::SlotMode) -> &'static str {
+        match (self.slot_kind, mode) {
+            (SlotKind::Cli, crate::session::slotted::SlotMode::Legacy) => "antigravity-oauth-token",
+            (SlotKind::Cli, crate::session::slotted::SlotMode::Unified) => {
+                "antigravity-oauth-token-unified"
+            }
+            (SlotKind::App, crate::session::slotted::SlotMode::Legacy) => {
+                "jetski-standalone-oauth-token"
+            }
+            (SlotKind::App, crate::session::slotted::SlotMode::Unified) => {
+                "jetski-standalone-oauth-token-unified"
+            }
+        }
+    }
+
+    pub fn unified_slot_file(&self) -> PathBuf {
+        self.slot_file_for_mode(crate::session::slotted::SlotMode::Unified)
+    }
+
+    pub fn slot_file_for_mode(&self, mode: crate::session::slotted::SlotMode) -> PathBuf {
+        self.active_slot_dir.join(self.slot_filename_for_mode(mode))
+    }
+
+    pub fn file_unified_flag_file(&self) -> PathBuf {
+        self.active_slot_dir.join(if self.slot_kind.is_app() {
+            "jetski-standalone-oauth-token-unified-session"
+        } else {
+            "antigravity-oauth-token-unified-session"
+        })
+    }
+
+    pub fn keyring_unified_flag_file(&self) -> PathBuf {
+        self.slot_root.join("antigravity-unified-session")
     }
 
     pub fn index_file(&self) -> PathBuf {

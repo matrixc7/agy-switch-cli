@@ -28,6 +28,12 @@ pub struct TokenRecord {
     pub project_id: Option<String>,
     #[serde(default)]
     pub is_gcp_tos: bool,
+    /// `true` when issued by `agy 1.6.0+` / App `44.9.1+` Unified OAuth (`flexible-api`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unified: bool,
+    /// Upstream session auth method (`"consumer"` / `"business"`), preserved across switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
 }
 
 fn default_token_type() -> String {
@@ -47,11 +53,21 @@ impl fmt::Debug for TokenRecord {
             .field("granted_scopes", &self.granted_scopes)
             .field("project_id", &self.project_id)
             .field("is_gcp_tos", &self.is_gcp_tos)
+            .field("is_unified", &self.is_unified)
+            .field("auth_method", &self.auth_method)
             .finish()
     }
 }
 
 impl TokenRecord {
+    pub fn effective_is_unified(&self) -> bool {
+        self.is_unified
+            || self
+                .oauth_client_key
+                .as_deref()
+                .is_some_and(crate::oauth::unified::is_unified_client_key)
+    }
+
     pub fn refresh_token_fingerprint(&self) -> String {
         token_digest(&self.refresh_token)
     }
@@ -149,6 +165,8 @@ mod tests {
             granted_scopes: Some(vec!["openid".into()]),
             project_id: Some("proj-1".into()),
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         };
         let rendered = format!("{rec:?}");
         assert!(!rendered.contains("super-secret"));

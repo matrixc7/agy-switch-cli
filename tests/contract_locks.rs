@@ -1964,7 +1964,11 @@ fn tui_pty_resize_guards_hidden_actions_and_stale_confirmations() {
     screen.clear();
     pty.resize(60, 16);
     let compact_after_resize = pty.wait_for_text(&mut screen, "┌", 80);
-    assert!(compact_after_resize.contains("┌") && !compact_after_resize.contains("Last Used"));
+    assert!(
+        compact_after_resize.contains("┌")
+            && compact_after_resize.contains("Last Used")
+            && !compact_after_resize.contains("Last Used (dur)")
+    );
     pty.send(b"y");
     screen.clear();
     pty.resize(80, 24);
@@ -2492,6 +2496,8 @@ esac
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now,
     );
@@ -3687,4 +3693,324 @@ fn switch_succeeds_when_home_dir_is_symlink() {
         &p,
     );
     assert_eq!(fs::read_dir(p.global_locks_dir()).unwrap().count(), 1);
+}
+
+#[test]
+fn slotted_dual_mode_switch_from_local_wal_residue_and_app_slot() {
+    use agy_switch_cli::session::journal::{write_journal, SwitchJournal};
+    use agy_switch_cli::session::payload::{
+        bytes_sha256_hex, serialize_session_payload_for_account,
+    };
+    use agy_switch_cli::session::slotted::SlotMode;
+
+    let env = IsolatedEnv::new();
+    env.init_agy_slot_dir();
+    let paths = env.paths();
+    let now = 1_800_000_000i64;
+
+    // 1. Unified CLI file + flag (no legacy file): `--slot auto` resolves `cli`, `status` reports
+    //    `slot_mode: "unified"`, and `--from-local` imports offline as `is_unified: true`.
+    let uni_json = serde_json::json!({
+        "token": {
+            "access_token": "ya29.uni-init",
+            "token_type": "Bearer",
+            "refresh_token": "1//UNI_CLI_RT",
+            "expiry": "2099-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer",
+        "unified": true,
+        "id_token_email": "alice@example.com"
+    });
+    fs::write(
+        paths.unified_slot_file(),
+        serde_json::to_vec(&uni_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(paths.file_unified_flag_file(), b"").unwrap();
+
+    let st_uni = env.cli_cmd().args(["--json", "status"]).output().unwrap();
+    assert_eq!(st_uni.status.code(), Some(0));
+    let st_j: serde_json::Value = serde_json::from_slice(&st_uni.stdout).unwrap();
+    assert_eq!(st_j["slot"], "cli");
+    assert_eq!(st_j["slot_mode"], "unified");
+    assert!(st_j["slot_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("antigravity-oauth-token-unified"));
+
+    // Reject forcing legacy client when importing a unified local session.
+    let bad_imp = env
+        .cli_cmd()
+        .args([
+            "--json",
+            "accounts",
+            "add",
+            "--from-local",
+            "--client",
+            "antigravity_enterprise",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_imp.status.code(), Some(6));
+
+    let imp_uni = env
+        .cli_cmd()
+        .args(["--json", "accounts", "add", "--from-local"])
+        .output()
+        .unwrap();
+    assert_eq!(imp_uni.status.code(), Some(0));
+    let imp_j: serde_json::Value = serde_json::from_slice(&imp_uni.stdout).unwrap();
+    assert_eq!(imp_j["account"]["email"], "alice@example.com");
+    assert_eq!(imp_j["account"]["is_unified"], true);
+    assert_eq!(imp_j["account"]["oauth_client_key"], "antigravity_unified");
+
+    // 2. Strict flag gating (no cross-slot read fallback): if flag exists & unified file removed
+    //    while legacy file exists, `--from-local` fails not_found instead of reading legacy.
+    fs::write(
+        &paths.active_slot_file,
+        serde_json::to_vec(&serde_json::json!({
+            "token": {"access_token": "ya29.leg", "token_type": "Bearer", "refresh_token": "1//LEG_ONLY", "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "consumer",
+            "id_token_email": "bob@example.com"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(paths.unified_slot_file()).unwrap();
+    let no_fb = env
+        .cli_cmd()
+        .args(["--json", "accounts", "add", "--from-local"])
+        .output()
+        .unwrap();
+    assert_eq!(no_fb.status.code(), Some(3));
+    fs::write(
+        paths.unified_slot_file(),
+        serde_json::to_vec(&uni_json).unwrap(),
+    )
+    .unwrap();
+
+    // 3. Seed legacy account & switch Unified -> Legacy -> Unified, verifying flag & residue cleanup.
+    let repo = env.repo();
+    let legacy_acc = sample_account("acc-leg", "bob@example.com", now);
+    repo.with_write_lock(|tx| tx.upsert_account(legacy_acc.clone(), false, now))
+        .unwrap();
+
+    let sw_leg = env
+        .cli_cmd()
+        .args(["--json", "switch", "bob@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(sw_leg.status.code(), Some(0));
+    assert!(paths.active_slot_file.exists());
+    assert!(!paths.file_unified_flag_file().exists());
+    assert!(!paths.unified_slot_file().exists());
+    let leg_raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.active_slot_file).unwrap()).unwrap();
+    assert!(leg_raw.get("unified").is_none());
+
+    let sw_uni = env
+        .cli_cmd()
+        .args(["--json", "switch", "alice@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(sw_uni.status.code(), Some(0));
+    assert!(paths.file_unified_flag_file().exists());
+    assert!(paths.unified_slot_file().exists());
+    let uni_written: serde_json::Value =
+        serde_json::from_slice(&fs::read(paths.unified_slot_file()).unwrap()).unwrap();
+    assert_eq!(uni_written["unified"], true);
+
+    // 4. Cross-mode WAL residue check: legacy target written & flag removed, but unified file left -> exit 7.
+    let leg_payload = serialize_session_payload_for_account(&legacy_acc).unwrap();
+    let leg_dig = bytes_sha256_hex(leg_payload.as_bytes());
+    let mut j = SwitchJournal::new_file(
+        "op-cross".into(),
+        "acc-leg".into(),
+        Some("prev-uni-dig".into()),
+        Some(leg_dig),
+        now + 10,
+    );
+    j.prev_mode = Some(SlotMode::Unified);
+    j.target_mode = Some(SlotMode::Legacy);
+    fs::write(&paths.active_slot_file, &leg_payload).unwrap();
+    fs::remove_file(paths.file_unified_flag_file()).unwrap();
+    // Keep `unified_slot_file()` on disk as residue!
+    write_journal(&paths, &j).unwrap();
+    let res_st = env.cli_cmd().args(["--json", "status"]).output().unwrap();
+    assert_eq!(res_st.status.code(), Some(7));
+    fs::remove_file(paths.switch_journal_file()).unwrap();
+    fs::write(paths.file_unified_flag_file(), b"").unwrap();
+
+    // 5. Export -> Import preserves `is_unified`, and `--clear-active-slot` clears both slots & flag.
+    let exp_path = env.tmp_path().join("unified-backup.json");
+    let exp = env
+        .cli_cmd()
+        .args([
+            "accounts",
+            "export",
+            "--output",
+            exp_path.to_str().unwrap(),
+            "--include-secrets",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp.status.code(), Some(0));
+    let exp_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&exp_path).unwrap()).unwrap();
+    let exp_uni = exp_json["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "alice@example.com")
+        .unwrap();
+    assert_eq!(exp_uni["is_unified"], true);
+
+    let del = env
+        .cli_cmd()
+        .args([
+            "accounts",
+            "delete",
+            "alice@example.com",
+            "--force",
+            "--clear-active-slot",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(del.status.code(), Some(0));
+    assert!(!paths.active_slot_file.exists());
+    assert!(!paths.unified_slot_file().exists());
+    assert!(!paths.file_unified_flag_file().exists());
+
+    // 6. App slot unified discovery, import & switch (`jetski-standalone-oauth-token-unified`).
+    let app_paths = paths
+        .clone()
+        .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
+    fs::write(
+        app_paths.unified_slot_file(),
+        serde_json::to_vec(&uni_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(app_paths.file_unified_flag_file(), b"").unwrap();
+    let app_st = env.cli_cmd().args(["--json", "status"]).output().unwrap();
+    assert_eq!(app_st.status.code(), Some(0));
+    let app_st_j: serde_json::Value = serde_json::from_slice(&app_st.stdout).unwrap();
+    assert_eq!(app_st_j["slot"], "app");
+    assert_eq!(app_st_j["slot_mode"], "unified");
+    let app_imp = env
+        .cli_cmd()
+        .args(["--json", "accounts", "add", "--from-local"])
+        .output()
+        .unwrap();
+    assert_eq!(app_imp.status.code(), Some(0));
+    let app_sw_leg = env
+        .cli_cmd()
+        .args(["--slot", "app", "--json", "switch", "bob@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(app_sw_leg.status.code(), Some(0));
+    assert!(app_paths.active_slot_file.exists());
+    assert!(!app_paths.file_unified_flag_file().exists());
+    assert!(!app_paths.unified_slot_file().exists());
+    let app_sw_uni = env
+        .cli_cmd()
+        .args(["--slot", "app", "--json", "switch", "alice@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(app_sw_uni.status.code(), Some(0));
+    assert!(app_paths.file_unified_flag_file().exists());
+    let app_uni_raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(app_paths.unified_slot_file()).unwrap()).unwrap();
+    assert_eq!(app_uni_raw["unified"], true);
+    assert!(app_uni_raw["writer_id"]
+        .as_str()
+        .is_some_and(|w| w.len() == 43));
+}
+
+#[test]
+fn accounts_label_subcommand_sets_clears_and_rejects_blank_or_secrets() {
+    let env = IsolatedEnv::new();
+    let now = 1_800_000_000i64;
+    let repo = env.repo();
+    let acc = sample_account("acc-lbl", "alice@example.com", now);
+    repo.with_write_lock(|tx| tx.upsert_account(acc, true, now))
+        .unwrap();
+
+    // 1. Set label via email with `--json` -> matches `enable`/`disable` `{ "account": ... }` shape.
+    let set_out = env
+        .cli_cmd()
+        .args([
+            "--json",
+            "accounts",
+            "label",
+            "alice@example.com",
+            "  主号  工作  ",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set_out.status.code(), Some(0));
+    let set_j: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_j["account"]["id"], "acc-lbl");
+    assert_eq!(set_j["account"]["custom_label"], "主号 工作");
+
+    // 2. Reject missing arg, conflicting args, whitespace-only text, and secret-like strings (exit 2, zero echo).
+    for bad_args in [
+        vec!["accounts", "label", "acc-lbl"],
+        vec!["accounts", "label", "acc-lbl", "work", "--clear"],
+        vec!["accounts", "label", "acc-lbl", "   \t  "],
+        vec!["accounts", "label", "acc-lbl", "1//SECRET_LABEL_LEAK_GUARD"],
+        vec![
+            "accounts",
+            "label",
+            "acc-lbl",
+            "note ya29.SECRET_ACCESS_LABEL",
+        ],
+    ] {
+        let out = env.cli_cmd().args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("SECRET_LABEL_LEAK_GUARD"));
+        assert!(!stderr.contains("SECRET_ACCESS_LABEL"));
+    }
+    assert_eq!(
+        repo.read_account_unchecked("acc-lbl")
+            .unwrap()
+            .custom_label
+            .as_deref(),
+        Some("主号 工作")
+    );
+
+    // 3. Clear label via `--clear` -> `custom_label` removed.
+    let clr_out = env
+        .cli_cmd()
+        .args(["--json", "accounts", "label", "acc-lbl", "--clear"])
+        .output()
+        .unwrap();
+    assert_eq!(clr_out.status.code(), Some(0));
+    let clr_j: serde_json::Value = serde_json::from_slice(&clr_out.stdout).unwrap();
+    assert!(clr_j["account"].get("custom_label").is_none());
+    assert!(repo
+        .read_account_unchecked("acc-lbl")
+        .unwrap()
+        .custom_label
+        .is_none());
+}
+
+#[test]
+fn accounts_label_rejects_json_quoted_tokens_and_field_snippets() {
+    let (e, ac) = (IsolatedEnv::new(), "accounts");
+    let (r, a) = (e.repo(), sample_account("a1", "alice@example.com", 1));
+    assert!(r.with_write_lock(|t| t.upsert_account(a, true, 1)).is_ok());
+    let c = |v: &[&str], n| {
+        let o = e.cli_cmd().args(v).output().unwrap();
+        let s = [o.stdout, o.stderr].concat();
+        o.status.code() == Some(n) && !s.windows(5).any(|w| w == b"JSON_")
+    };
+    let bad = |b| c(&[ac, "label", "a1", b], 2) && c(&["--json", ac, "label", "a1", b], 2);
+    assert!(bad("\"1//JSON_Q_SEC\"") && bad("{\"refresh_token\":\"1//JSON_F_SEC\"}"));
+    assert!(c(&["--json", ac, "list"], 0));
 }

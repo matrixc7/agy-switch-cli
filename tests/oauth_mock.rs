@@ -8,15 +8,18 @@ use agy_switch_cli::oauth::flow::{
     GOOGLE_AUTH_URL,
 };
 use agy_switch_cli::oauth::refresh::{
-    complete_reauthorize_exchange_locked, exchange_authorization_code, OAuthRuntime,
+    bootstrap_and_persist_refresh_token as add_rt, complete_reauthorize_exchange_locked,
+    exchange_authorization_code, OAuthRuntime,
 };
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
+use agy_switch_cli::oauth::unified::{UNIFIED_CLIENT_ID as UID, UNIFIED_CLIENT_KEY as UKEY};
 use agy_switch_cli::paths::HeadlessPaths;
 use agy_switch_cli::quota::official_cli::{
     refresh_active_slot_quota_with_runner, OfficialCliUsageOutcome,
 };
 use agy_switch_cli::session::backend::{CredentialBackend, FileSessionBackend};
 use agy_switch_cli::session::payload::serialize_session_payload;
+use agy_switch_cli::session::slotted::SlotMode::{Legacy, Unified};
 use agy_switch_cli::store::repository::StoreRepository;
 use agy_switch_cli::transport::client::RequestBody;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -160,6 +163,8 @@ async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merge
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now,
     );
@@ -180,6 +185,8 @@ async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merge
             ]),
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now + 1,
     );
@@ -305,6 +312,8 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
             ]),
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now,
     );
@@ -365,6 +374,8 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         now,
     );
@@ -1051,6 +1062,8 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
                 ]),
                 project_id: None,
                 is_gcp_tos: true,
+                is_unified: false,
+                auth_method: None,
             },
             email_mismatch: false,
             input_rt_digest: None,
@@ -1128,6 +1141,8 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
                 ]),
                 project_id: Some("proj-synth".into()),
                 is_gcp_tos: true,
+                is_unified: false,
+                auth_method: None,
             },
             now,
         );
@@ -1208,6 +1223,8 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
             ]),
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         1_800_000_000,
     );
@@ -1260,4 +1277,164 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
     assert_eq!(json_stderr.trim().lines().count(), 1);
     let _: serde_json::Value = serde_json::from_str(json_stderr.trim()).unwrap();
     assert!(!json_stderr.contains("PROXY_SECRET_CRED_555"));
+}
+
+#[tokio::test]
+async fn unified_oauth_exchange_downscoped_refresh_and_legacy_client_guard() {
+    use agy_switch_cli::oauth::unified::{
+        UNIFIED_CLIENT_ID, UNIFIED_CLIENT_KEY, UNIFIED_EXCHANGE_SCOPE, UNIFIED_FLEXIBLE_SCOPE,
+        UNIFIED_IDENTITY_REFRESH_SCOPE,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = new_repo(tmp.path());
+    let now = 1_800_000_000i64;
+
+    // 1. Default registry activates `antigravity_unified` while keeping `antigravity_enterprise` built-in.
+    let reg = OAuthClientRegistry::load(repo.paths()).unwrap();
+    let def = reg.select_for_login(None).unwrap();
+    assert_eq!(def.key, UNIFIED_CLIENT_KEY);
+    assert!(def.is_unified);
+    assert_eq!(def.client_id, UNIFIED_CLIENT_ID);
+    assert!(reg.get("antigravity_enterprise").is_some());
+
+    // 2. Unified authorization URL requests `flexible-api` + PKCE S256 without `include_granted_scopes`.
+    let session = build_authorization_session(def, 54547, GOOGLE_AUTH_URL).unwrap();
+    assert!(session.auth_url.contains("flexible-api"));
+    assert!(session.auth_url.contains("code_challenge_method=S256"));
+    assert!(!session.auth_url.contains("include_granted_scopes"));
+
+    // 3. Unified code exchange sends downscoped `openid userinfo.email` and marks `is_unified = true`.
+    let exchange_mock = MockTransport::from_handler(|req| {
+        let RequestBody::Form(ref pairs) = req.body else {
+            panic!("expected form body");
+        };
+        let map: HashMap<_, _> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("client_id"), Some(&UNIFIED_CLIENT_ID));
+        assert_eq!(map.get("scope"), Some(&UNIFIED_EXCHANGE_SCOPE));
+        Ok(MockTransport::json_response(
+            200,
+            json!({
+                "access_token": "ya29.unified_at",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "refresh_token": "1//unified_rt_001",
+                "scope": UNIFIED_EXCHANGE_SCOPE
+            }),
+        ))
+    });
+    let tok = exchange_authorization_code(
+        &exchange_mock,
+        &fast_oauth_endpoints(),
+        &session,
+        "4/unified-code",
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(tok.is_unified);
+    assert_eq!(tok.oauth_client_key.as_deref(), Some(UNIFIED_CLIENT_KEY));
+    assert_eq!(tok.auth_method.as_deref(), Some("consumer"));
+    assert!(reg.missing_required_scopes(&tok).is_empty());
+
+    // Flexible-api scope response also satisfies unified scope checks.
+    let mut flex_tok = tok.clone();
+    flex_tok.granted_scopes = Some(vec![UNIFIED_FLEXIBLE_SCOPE.to_string()]);
+    assert!(reg.missing_required_scopes(&flex_tok).is_empty());
+
+    // 4. Unified refresh sends downscoped identity scope and blocks forcing legacy client.
+    let acc = AccountRecord::new("acc-uni-1".into(), "alice@example.com".into(), tok, now);
+    repo.with_write_lock(|tx| tx.upsert_account(acc, true, now))
+        .unwrap();
+
+    let refresh_mock = MockTransport::from_handler(|req| {
+        if req.url.contains("userinfo") {
+            return Ok(MockTransport::json_response(
+                200,
+                json!({"email": "alice@example.com", "name": "Alice"}),
+            ));
+        }
+        let RequestBody::Form(ref pairs) = req.body else {
+            panic!("expected form body");
+        };
+        let map: HashMap<_, _> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("client_id"), Some(&UNIFIED_CLIENT_ID));
+        assert_eq!(map.get("scope"), Some(&UNIFIED_IDENTITY_REFRESH_SCOPE));
+        Ok(MockTransport::json_response(
+            200,
+            json!({
+                "access_token": "ya29.unified_refreshed",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "scope": UNIFIED_IDENTITY_REFRESH_SCOPE
+            }),
+        ))
+    });
+    let (refreshed, created) = add_rt(
+        OAuthRuntime::new(&repo, &refresh_mock, &fast_oauth_endpoints(), &reg),
+        "1//unified_rt_001",
+        None,
+        None,
+        now + 30,
+    )
+    .await
+    .unwrap();
+    assert!(!created);
+    assert!(refreshed.token.is_unified);
+    assert_eq!(refreshed.token.access_token, "ya29.unified_refreshed");
+
+    let mismatch_err = add_rt(
+        OAuthRuntime::new(&repo, &refresh_mock, &fast_oauth_endpoints(), &reg),
+        "1//unified_rt_001",
+        Some("antigravity_enterprise"),
+        None,
+        now + 60,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mismatch_err.error_code, "oauth_client_mismatch");
+}
+
+#[tokio::test]
+async fn cross_mode_relogin_sync_back_updates_client_binding_and_slot() {
+    let (env, ent) = (common::IsolatedEnv::new(), Some("antigravity_enterprise"));
+    let (repo, p, _) = (env.repo(), env.paths(), env.init_agy_slot_dir());
+    let a = common::make_synthetic_account("acc-a", "alice@example.com", "1//l1", 2000, 1000);
+    let b = common::make_synthetic_account("acc-b", "bob@example.com", "1//b1", 2000, 1000);
+    let ok1 = repo.with_write_lock(|t| t.upsert_account(a, true, 1000));
+    let ok2 = repo.with_write_lock(|t| t.upsert_account(b, false, 1000));
+    let hop = |rt: &str, m| {
+        let j = json!({"token":{"access_token":"ya29.s","refresh_token":rt,"expiry":"2099-01-01T00:00:00Z"},"unified":m==Unified,"id_token_email":"alice@example.com"});
+        let w = FileSessionBackend.write_slot_for_mode(&p, m, &j.to_string());
+        for id in ["acc-b", "acc-a"] {
+            let mut c = env.cli_cmd();
+            assert!(w.is_ok() && c.args(["switch", id]).status().unwrap().success());
+        }
+        repo.read_account_unchecked("acc-a").unwrap().token
+    };
+    let same = hop("1//l2", Legacy);
+    assert!(!same.is_unified && same.oauth_client_key.as_deref() == ent);
+    let (u, ep) = (hop("1//u3", Unified), fast_oauth_endpoints());
+    let reg = OAuthClientRegistry::load(&p).unwrap();
+    assert!(ok1.is_ok() && ok2.is_ok() && u.is_unified && p.file_unified_flag_file().exists());
+    assert!(u.oauth_client_key.as_deref() == Some(UKEY) && p.unified_slot_file().exists());
+    let mock = MockTransport::from_handler(|r| {
+        let info = r.url.contains("userinfo");
+        assert!(info || matches!(&r.body, RequestBody::Form(f) if f.iter().any(|x| x.1 == UID)));
+        let v = json!({"email":"alice@example.com","access_token":"a","expires_in":60,"scope":"openid"});
+        Ok(MockTransport::json_response(200, v))
+    });
+    let rt = OAuthRuntime::new(&repo, &mock, &ep, &reg);
+    assert!(add_rt(rt, "1//u3", None, None, 1030).await.is_ok());
+    let e = add_rt(rt, "1//u3", ent, None, 1040).await.unwrap_err();
+    let l = hop("1//l4", Legacy);
+    assert!(u.granted_scopes.is_none() && e.error_code == "oauth_client_mismatch");
+    assert!(!l.is_unified && l.oauth_client_key.is_none());
+    assert!(!p.file_unified_flag_file().exists() && !p.unified_slot_file().exists());
 }

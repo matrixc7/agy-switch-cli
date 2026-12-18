@@ -2,6 +2,9 @@ use crate::domain::config::OAuthFileConfig;
 use crate::domain::token::TokenRecord;
 use crate::error::{CliError, CliResult};
 use crate::oauth::flow::BASE_CONSUMER_SCOPES;
+use crate::oauth::unified::{
+    builtin_unified_client, is_unified_client_key, unified_scopes_satisfy_all, UNIFIED_CLIENT_KEY,
+};
 use crate::paths::HeadlessPaths;
 use crate::store::repository::read_headless_config_readonly;
 use serde::{Deserialize, Serialize};
@@ -37,6 +40,7 @@ pub struct OAuthClientConfig {
     pub client_id: String,
     pub client_secret: String,
     pub is_builtin: bool,
+    pub is_unified: bool,
     pub request_scopes: Vec<String>,
     pub required_scopes: Vec<String>,
 }
@@ -49,6 +53,7 @@ impl fmt::Debug for OAuthClientConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("is_builtin", &self.is_builtin)
+            .field("is_unified", &self.is_unified)
             .field("request_scopes", &self.request_scopes)
             .field("required_scopes", &self.required_scopes)
             .finish()
@@ -62,6 +67,8 @@ pub struct OAuthClientDescriptor {
     pub client_id: String,
     pub is_active: bool,
     pub is_builtin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unified: bool,
     pub request_scopes: Vec<String>,
     pub required_scopes: Vec<String>,
 }
@@ -174,17 +181,24 @@ impl OAuthClientRegistry {
             .and_then(|c| c.required_scopes.as_deref())
             .map(clean_scope_vec)
             .filter(|v| !v.is_empty());
-        let global_required_scopes = env_req.or(file_req).unwrap_or_else(default_required_scopes);
+        let explicit_global_req = env_req.or(file_req);
+        let global_required_scopes = explicit_global_req
+            .clone()
+            .unwrap_or_else(default_required_scopes);
 
-        let mut clients = vec![OAuthClientConfig {
-            key: BUILTIN_CLIENT_KEY.to_string(),
-            label: "Antigravity Enterprise".to_string(),
-            client_id: BUILTIN_CLIENT_ID.to_string(),
-            client_secret: BUILTIN_CLIENT_SECRET.to_string(),
-            is_builtin: true,
-            request_scopes: default_request_scopes(),
-            required_scopes: global_required_scopes.clone(),
-        }];
+        let mut clients = vec![
+            builtin_unified_client(explicit_global_req),
+            OAuthClientConfig {
+                key: BUILTIN_CLIENT_KEY.to_string(),
+                label: "Antigravity Enterprise".to_string(),
+                client_id: BUILTIN_CLIENT_ID.to_string(),
+                client_secret: BUILTIN_CLIENT_SECRET.to_string(),
+                is_builtin: true,
+                is_unified: false,
+                request_scopes: default_request_scopes(),
+                required_scopes: global_required_scopes.clone(),
+            },
+        ];
 
         let upsert_client = |clients: &mut Vec<OAuthClientConfig>, custom: OAuthClientConfig| {
             if let Some(pos) = clients.iter().position(|c| c.key == custom.key) {
@@ -226,6 +240,7 @@ impl OAuthClientRegistry {
                             (default_request_scopes(), global_required_scopes.clone())
                         })
                 });
+                let is_unified = is_unified_client_key(&key);
                 upsert_client(
                     &mut clients,
                     OAuthClientConfig {
@@ -234,6 +249,7 @@ impl OAuthClientRegistry {
                         client_id: cid.to_string(),
                         client_secret: csec.to_string(),
                         is_builtin: false,
+                        is_unified,
                         request_scopes,
                         required_scopes,
                     },
@@ -308,19 +324,19 @@ impl OAuthClientRegistry {
         } else if let Some(ck) = cfg_active {
             (ck, "config.json oauth.active_client_key")
         } else {
-            (BUILTIN_CLIENT_KEY.to_string(), "default")
+            (UNIFIED_CLIENT_KEY.to_string(), "default")
         };
 
         if !clients.iter().any(|c| c.key == active_key) {
             warnings.push(format!(
                 "Configured {active_source} '{}' is not registered; falling back to '{}'.",
                 sanitize_key_for_log(&active_key),
-                BUILTIN_CLIENT_KEY
+                UNIFIED_CLIENT_KEY
             ));
             active_key = clients
                 .first()
                 .map(|c| c.key.clone())
-                .unwrap_or_else(|| BUILTIN_CLIENT_KEY.to_string());
+                .unwrap_or_else(|| UNIFIED_CLIENT_KEY.to_string());
         }
 
         Self {
@@ -344,6 +360,7 @@ impl OAuthClientRegistry {
                 client_id: c.client_id.clone(),
                 is_active: c.key == self.active_key,
                 is_builtin: c.is_builtin,
+                is_unified: c.is_unified,
                 request_scopes: c.request_scopes.clone(),
                 required_scopes: c.required_scopes.clone(),
             })
@@ -362,9 +379,14 @@ impl OAuthClientRegistry {
         let Some(ref granted) = token.granted_scopes else {
             return Vec::new();
         };
-        let required = token
+        if token.effective_is_unified() && unified_scopes_satisfy_all(granted) {
+            return Vec::new();
+        }
+        let lookup_key = token
             .oauth_client_key
             .as_deref()
+            .or_else(|| token.is_unified.then_some(UNIFIED_CLIENT_KEY));
+        let required = lookup_key
             .and_then(|k| self.get(k))
             .map(|c| c.required_scopes.as_slice())
             .unwrap_or(self.global_required_scopes.as_slice());
@@ -407,13 +429,23 @@ impl OAuthClientRegistry {
         })
     }
 
-    /// Candidate probe list ONLY for legacy accounts with `oauth_client_key == None`.
+    /// Candidate probe list ONLY for unbound accounts with `oauth_client_key == None`.
     pub fn legacy_probe_candidates(&self) -> Vec<OAuthClientConfig> {
+        self.probe_candidates_for(false)
+    }
+
+    /// Candidate probe list respecting whether a token is already known to be unified.
+    pub fn probe_candidates_for(&self, is_unified_hint: bool) -> Vec<OAuthClientConfig> {
         let mut out = Vec::with_capacity(self.clients.len());
         if let Some(active) = self.get(&self.active_key) {
-            out.push(active.clone());
+            if !is_unified_hint || active.is_unified {
+                out.push(active.clone());
+            }
         }
         for c in &self.clients {
+            if is_unified_hint && !c.is_unified {
+                continue;
+            }
             if !out.iter().any(|existing| existing.key == c.key) {
                 out.push(c.clone());
             }

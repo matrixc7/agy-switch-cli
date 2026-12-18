@@ -576,10 +576,21 @@ pub(super) fn render_compact_bordered_dashboard(
     let avail_table_rows = rows.saturating_sub(top_lines.len() + bottom_lines.len());
     let can_render_table =
         avail_table_rows >= 5 || (view.accounts.is_empty() && avail_table_rows >= 4);
+    let last_used_cells: Vec<String> = view
+        .accounts
+        .iter()
+        .map(|acc| {
+            format_last_used_cell_compact(
+                acc,
+                active_slot_id == Some(acc.id.as_str()),
+                view.now_unix,
+            )
+        })
+        .collect();
     let table_layout = AccountTableLayout::compute(
         view.accounts,
-        &[],
-        TableColMode::Compact4Col,
+        &last_used_cells,
+        TableColMode::Compact5Col,
         cols,
         view.now_unix,
     );
@@ -589,9 +600,13 @@ pub(super) fn render_compact_bordered_dashboard(
     if view.accounts.is_empty() {
         *view.scroll_offset = 0;
         if can_render_table {
-            for line in
-                table_layout.render_slice(view, &[], active_slot_id, 0, (0, 0, false, false))
-            {
+            for line in table_layout.render_slice(
+                view,
+                &last_used_cells,
+                active_slot_id,
+                0,
+                (0, 0, false, false),
+            ) {
                 frame_lines.push(truncate_to_cols(&line, cols));
             }
         }
@@ -606,7 +621,7 @@ pub(super) fn render_compact_bordered_dashboard(
         *view.scroll_offset = start;
         for line in table_layout.render_slice(
             view,
-            &[],
+            &last_used_cells,
             active_slot_id,
             cur,
             (start, end, show_top, show_bottom),

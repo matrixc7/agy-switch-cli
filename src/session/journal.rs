@@ -5,6 +5,7 @@ use crate::session::backend::{
     BackendPreWriteSnapshot, BackendReplicaInspection, CredentialBackend, FileSessionBackend,
     SlotInspectState,
 };
+use crate::session::slotted::SlotMode;
 use crate::store::fs_atomic::{
     read_regular_file_opt_bounded, remove_file_durable, write_atomic_durable,
     write_atomic_durable_create_new, MAX_STORE_FILE_BYTES,
@@ -45,6 +46,12 @@ pub struct SwitchJournal {
     pub target_digest: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_slot: bool,
+    /// Pre-switch effective slot mode (`legacy` / `unified`; `None` for legacy journals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_mode: Option<SlotMode>,
+    /// Target slot mode (`legacy` / `unified`; `None` for legacy journals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<SlotMode>,
     pub started_at: i64,
 }
 
@@ -55,6 +62,7 @@ impl SwitchJournal {
         target_account_id: String,
         outgoing_owner: Option<String>,
         target_digest: String,
+        target_mode: SlotMode,
         started_at: i64,
     ) -> Self {
         let (prev_digest, prev_keyring_digest) = if pre_snap.uses_file {
@@ -73,6 +81,8 @@ impl SwitchJournal {
             prev_keyring_uniform: !pre_snap.uses_keyring || pre_snap.keyring_uniform,
             target_digest: Some(target_digest),
             clear_slot: false,
+            prev_mode: Some(pre_snap.effective_slot_mode()),
+            target_mode: Some(target_mode),
             started_at,
         }
     }
@@ -92,6 +102,7 @@ impl SwitchJournal {
                 target_account_id,
                 None,
                 String::new(),
+                SlotMode::Legacy,
                 started_at,
             )
         }
@@ -116,6 +127,8 @@ impl SwitchJournal {
             prev_keyring_uniform: true,
             target_digest,
             clear_slot,
+            prev_mode: None,
+            target_mode: None,
             started_at,
         }
     }
@@ -160,6 +173,11 @@ impl SwitchJournal {
     }
 
     fn replicas_match(&self, replicas: &BackendReplicaInspection, target: bool) -> bool {
+        let exp_mode = if target {
+            self.target_mode.unwrap_or(SlotMode::Legacy)
+        } else {
+            self.prev_mode.unwrap_or(SlotMode::Legacy)
+        };
         let (exp_file, exp_kr) = if target {
             let t = (!self.clear_slot)
                 .then_some(self.target_digest.as_deref())
@@ -174,14 +192,19 @@ impl SwitchJournal {
             (self.prev_digest.as_deref(), kr)
         };
         if self.needs_file()
-            && (!replicas.uses_file || !Self::state_matches(&replicas.file, exp_file))
+            && (!replicas.uses_file
+                || replicas.file_mode != exp_mode
+                || (exp_mode == SlotMode::Legacy && replicas.file_has_unified_residue)
+                || !Self::state_matches(&replicas.file, exp_file))
         {
             return false;
         }
         if self.needs_keyring() {
             let uniform_ok = (target || self.prev_keyring_uniform)
                 && replicas.uses_keyring
-                && replicas.keyring_all_collections_uniform;
+                && replicas.keyring_all_collections_uniform
+                && replicas.keyring_mode == Some(exp_mode)
+                && (exp_mode != SlotMode::Legacy || !replicas.keyring_has_unified_residue);
             return uniform_ok
                 && replicas
                     .keyring
@@ -342,8 +365,12 @@ pub fn diagnose_journal(
         "Active credential file cannot be verified.".to_string()
     } else if j.needs_keyring() && !replicas.keyring_all_collections_uniform {
         "Keyring collections are diverged or inconsistent.".to_string()
+    } else if (j.needs_file() && replicas.file_has_unified_residue)
+        || (j.needs_keyring() && replicas.keyring_has_unified_residue)
+    {
+        "Cross-slot unified credential residue detected while in legacy mode; refusing to overwrite.".to_string()
     } else {
-        "Active credential slot matches neither pre-switch nor target digest (partial write or external login); refusing to overwrite.".to_string()
+        "Active credential slot matches neither pre-switch nor target digest/mode (partial write or external login); refusing to overwrite.".to_string()
     };
     JournalDiagnosis::RecoveryIncomplete {
         target_account_id: j.target_account_id.clone(),
@@ -505,6 +532,8 @@ mod tests {
                 granted_scopes: None,
                 project_id: None,
                 is_gcp_tos: true,
+                is_unified: false,
+                auth_method: None,
             },
             1_700_000_000,
         )

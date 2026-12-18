@@ -89,31 +89,11 @@ pub(super) fn resolve_extra_dir_root(dir: &Path) -> Probe<PathBuf> {
     }
 }
 
-/// Discover `conversations` directories under one canonicalized extra root in two supported shapes
-/// (max depth 1, never following child symlinks outside the configured root):
-/// 1. `<root>/conversations` (single `--app-data-dir`)
-/// 2. `<root>/<child>/conversations` (one-level multi-session parent dir)
-pub(super) fn discover_extra_conv_dirs(
-    canon_root: &Path,
-    unreadable_databases: &mut u64,
-) -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
-    match resolve_child_dir_no_symlink(canon_root, CONVERSATIONS_DIR) {
-        Probe::Ready(conv_dir) => found.push(("direct".to_string(), conv_dir)),
-        Probe::Skip => {}
-        Probe::Unreadable => {
-            *unreadable_databases = unreadable_databases.saturating_add(1);
-        }
-    }
-
-    let rd = match fs::read_dir(canon_root) {
-        Ok(rd) => rd,
-        Err(_) => {
-            *unreadable_databases = unreadable_databases.saturating_add(1);
-            return found;
-        }
-    };
-
+/// Enumerate sorted 1-level real child directories under `canon_root` (excluding `conversations`
+/// and never following symlinks). Returns `(sorted_children, had_partial_entry_err)` on `Ok`, or
+/// `Err(())` if `canon_root` itself cannot be opened.
+pub(super) fn list_extra_root_child_dirs(canon_root: &Path) -> Result<(Vec<PathBuf>, bool), ()> {
+    let rd = fs::read_dir(canon_root).map_err(|_| ())?;
     let mut children = Vec::new();
     let mut had_err = false;
     for item in rd {
@@ -134,12 +114,39 @@ pub(super) fn discover_extra_conv_dirs(
             Err(_) => had_err = true,
         }
     }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((children.into_iter().map(|(_, p)| p).collect(), had_err))
+}
+
+/// Discover `conversations` directories under one canonicalized extra root in two supported shapes
+/// (max depth 1, never following child symlinks outside the configured root):
+/// 1. `<root>/conversations` (single `--app-data-dir`)
+/// 2. `<root>/<child>/conversations` (one-level multi-session parent dir)
+pub(super) fn discover_extra_conv_dirs(
+    canon_root: &Path,
+    unreadable_databases: &mut u64,
+) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    match resolve_child_dir_no_symlink(canon_root, CONVERSATIONS_DIR) {
+        Probe::Ready(conv_dir) => found.push(("direct".to_string(), conv_dir)),
+        Probe::Skip => {}
+        Probe::Unreadable => {
+            *unreadable_databases = unreadable_databases.saturating_add(1);
+        }
+    }
+
+    let (children, had_err) = match list_extra_root_child_dirs(canon_root) {
+        Ok(pair) => pair,
+        Err(()) => {
+            *unreadable_databases = unreadable_databases.saturating_add(1);
+            return found;
+        }
+    };
     if had_err {
         *unreadable_databases = unreadable_databases.saturating_add(1);
     }
 
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-    for (child_idx, (_name, child_path)) in children.into_iter().enumerate() {
+    for (child_idx, child_path) in children.into_iter().enumerate() {
         match resolve_child_dir_no_symlink(&child_path, CONVERSATIONS_DIR) {
             Probe::Ready(conv_dir) => {
                 found.push((format!("child/{child_idx}"), conv_dir));

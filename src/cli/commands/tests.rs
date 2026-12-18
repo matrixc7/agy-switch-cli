@@ -20,6 +20,8 @@ fn make_fresh_acc(id: &str, email: &str, now: i64) -> AccountRecord {
         ]),
         project_id: Some("proj-synth".into()),
         is_gcp_tos: true,
+        is_unified: false,
+        auth_method: None,
     };
     AccountRecord::new(id.into(), email.into(), tok, now)
 }
@@ -139,8 +141,14 @@ async fn readonly_diagnostics_probe_replicas_once_and_preserve_precedence() {
                 uses_keyring: self.uses_keyring_flag,
                 uses_file: self.uses_file_flag,
                 keyring: self.keyring_state.clone(),
+                keyring_mode: self
+                    .uses_keyring_flag
+                    .then_some(crate::session::slotted::SlotMode::Legacy),
+                keyring_has_unified_residue: false,
                 keyring_all_collections_uniform: true,
                 file,
+                file_mode: crate::session::slotted::SlotMode::Legacy,
+                file_has_unified_residue: false,
             }
         }
 
@@ -523,6 +531,8 @@ fn import_local_session_offline_clears_switched_out_and_resets_in_at_when_other_
             granted_scopes: None,
             project_id: None,
             is_gcp_tos: true,
+            is_unified: false,
+            auth_method: None,
         },
         t0,
     );

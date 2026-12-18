@@ -397,6 +397,8 @@ mod tests {
                 granted_scopes: None,
                 project_id: None,
                 is_gcp_tos: true,
+                is_unified: false,
+                auth_method: None,
             },
             now,
         )

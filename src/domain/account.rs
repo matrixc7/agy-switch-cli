@@ -293,6 +293,10 @@ pub struct TransferAccountItem {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
 }
 
 impl fmt::Debug for TransferAccountItem {
@@ -305,6 +309,8 @@ impl fmt::Debug for TransferAccountItem {
             .field("is_gcp_tos", &self.is_gcp_tos)
             .field("project_id", &self.project_id)
             .field("custom_label", &self.custom_label)
+            .field("is_unified", &self.is_unified)
+            .field("auth_method", &self.auth_method)
             .finish()
     }
 }
